@@ -60,7 +60,7 @@ The recording is a live trace from a home network, and `--privacy-hops 3` hides 
 
 ## Installation
 
-Each [release](https://github.com/gedejong/mtr-ng/releases) from 0.4.0 on has binaries for macOS and Linux, x86_64 and ARM, with checksums. Up to 0.3.0 mtr-ng lived at `edejong-dbc/mtr-ng`, an account that can no longer be reached, so the old repository, tap and crate stay at 0.3.0.
+Each [release](https://github.com/gedejong/mtr-ng/releases) from 0.4.0 on has binaries for macOS and Linux, x86_64 and ARM, with checksums. Up to 0.3.0 mtr-ng lived at `edejong-dbc/mtr-ng`, an account that can no longer be reached, so the old repository and tap stay at 0.3.0. The crate on crates.io is current again from 0.6.2 on.
 
 #### Shell installer (macOS, Linux)
 ```bash
@@ -80,9 +80,8 @@ sudo dpkg -i mtr-ng_*.deb
 ```
 
 #### Cargo
-The crate on crates.io is stuck at 0.3.0 for now, so install from GitHub:
 ```bash
-cargo install --locked --git https://github.com/gedejong/mtr-ng
+cargo install --locked mtr-ng
 ```
 
 ### From Source

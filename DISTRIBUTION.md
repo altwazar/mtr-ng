@@ -27,9 +27,9 @@ Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gn
 
 Windows is not shipped yet: it probes through the ICMP API, but that has been tested only over CI's loopback (BACKLOG X3e). FreeBSD is type-checked in CI only.
 
-The formula is pushed to [gedejong/homebrew-tap](https://github.com/gedejong/homebrew-tap). Publishing to crates.io is paused (BACKLOG C10).
+The formula is pushed to [gedejong/homebrew-tap](https://github.com/gedejong/homebrew-tap), and the crate is published to [crates.io](https://crates.io/crates/mtr-ng).
 
-Up to 0.3.0 the repository, the tap and the crate belonged to `edejong-dbc`, an account that can no longer be reached. They stay at 0.3.0; users of `edejong-dbc/tap` have to switch taps.
+Up to 0.3.0 the repository, the tap and the crate belonged to `edejong-dbc`, an account that can no longer be reached. The old repository and tap stay at 0.3.0, so users of `edejong-dbc/tap` have to switch taps. The crate has `gedejong` as an owner too, and 0.6.2 was the first version published from that account.
 
 ## Installing
 
@@ -43,8 +43,8 @@ brew install gedejong/tap/mtr-ng
 # Debian/Ubuntu
 sudo dpkg -i mtr-ng_*_amd64.deb
 
-# Cargo (crates.io is stuck at 0.3.0 until C10)
-cargo install --locked --git https://github.com/gedejong/mtr-ng
+# Cargo
+cargo install --locked mtr-ng
 ```
 
 `packaging/PKGBUILD` is an unmaintained draft; mtr-ng is not on the AUR.
@@ -64,12 +64,12 @@ mtr-ng opens its raw sockets in `main`, before anything else, and then gives up 
 
 1. Make sure CI on `master` is green.
 2. `scripts/bump-version.sh X.Y.Z`. It runs the CI gate locally, sets the version in `Cargo.toml` and `Cargo.lock`, regenerates the man page, commits, tags `vX.Y.Z` and, after one confirmation, pushes the commit and the tag together.
-3. The tag runs `.github/workflows/release.yml`. It builds every target and the `.deb`s, creates the GitHub release with all assets, then pushes the formula to the tap. Nothing is released unless every build succeeds.
+3. The tag runs `.github/workflows/release.yml`. It builds every target and the `.deb`s, creates the GitHub release with all assets, then pushes the formula to the tap and publishes the crate. Nothing is released unless every build succeeds.
 
 Repository secrets the release needs:
 
 - `HOMEBREW_TAP_TOKEN_PAT`: a token of gedejong's with write access to `gedejong/homebrew-tap` (fine-grained: *Contents: read and write* on that repository).
-- `CARGO_REGISTRY_TOKEN`, once crates.io publishing is back (C10): a crates.io token with the *publish-update* scope for `mtr-ng`.
+- `CARGO_REGISTRY_TOKEN`: a crates.io token of gedejong's with the *publish-update* scope for `mtr-ng`.
 
 The man page and the completions are generated from the CLI definition and checked in: `cargo run --example man > install/mtr-ng.1` and `cargo run --example completions` (tests fail when either is stale). The `.deb` installs the completions in `/usr/share/bash-completion/completions`, `/usr/share/zsh/vendor-completions` and `/usr/share/fish/vendor_completions.d`; other packages can do the same.
 

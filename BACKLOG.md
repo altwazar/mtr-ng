@@ -258,7 +258,7 @@ At the time of the review every install path was broken and CI was red.
     - lines 229-263 are a pasted tap README;
     - it claims Windows works.
   - `packaging/debian/control` and the `generate-rpm` metadata are dead. *S*
-- [ ] **C10 New home.** Up to 0.3.0 the repository, the tap and the crate belonged to `edejong-dbc`, which can no longer be reached; from 0.4.0 they live under `gedejong`. The old repository and `edejong-dbc/tap` stay at 0.3.0 without a pointer to the new home, and the 0.1.5-0.3.0 releases stay there (the tags are here).
+- [x] **C10 New home.** Up to 0.3.0 the repository, the tap and the crate belonged to `edejong-dbc`, which can no longer be reached; from 0.4.0 they live under `gedejong`. The old repository and `edejong-dbc/tap` stay at 0.3.0, and the 0.1.5-0.3.0 releases stay there (the tags are here); the old README points to the new home. **Crate done after 0.6.2:** crates.io added `gedejong` as an owner, 0.6.2 was published by hand on 2026-11-04, and `publish-crates.yml` is back among dist's publish jobs.
   - crates.io: `edejong-dbc` is the only owner of `mtr-ng`, so nothing newer can be published. Ask help@crates.io to add `gedejong` as an owner, or pick a new crate name. Then put `./publish-crates` back in `publish-jobs`, run `dist generate`, set `CARGO_REGISTRY_TOKEN`, and restore `cargo install --locked mtr-ng` in the README and DISTRIBUTION.md. *S*
 
 ## Features

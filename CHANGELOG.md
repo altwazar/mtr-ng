@@ -2,6 +2,10 @@
 
 Releases up to 0.3.0 are at [edejong-dbc/mtr-ng](https://github.com/edejong-dbc/mtr-ng/releases).
 
+## Unreleased
+
+- mtr-ng is on crates.io again: `cargo install --locked mtr-ng` installs 0.6.2, where the crate had been stuck at 0.3.0, and every release publishes the crate.
+
 ## 0.6.2 - 2026-10-30
 
 Zayo routers are placed where their names say, Chicago for ord8, instead of wherever the database had them, and the notes on screen are full sentences.

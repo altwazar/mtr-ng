@@ -8,7 +8,9 @@
 //! that arrived, and each reset. Played back in order, the same events build the
 //! same statistics. The path MTU search and `--flows auto`'s branch search are
 //! not recorded, so a replay shows the flows without the notes those searches
-//! add.
+//! add. The max-TTL canary that checks the target is reachable is recorded as a
+//! `canary` event for later analysis; a replay ignores it, since the reopens it
+//! caused are already in the hop events around it.
 //!
 //! Hops hidden by `--privacy-hops` are recorded with stand-ins (see `privacy`),
 //! so a log can be passed on like a report.
@@ -85,6 +87,20 @@ impl From<Answer> for IcmpResponseType {
     }
 }
 
+/// The log's name for a reply kind; `None` for a path MTU answer, which the
+/// record does not carry.
+fn answer(kind: IcmpResponseType) -> Option<Answer> {
+    Some(match kind {
+        IcmpResponseType::EchoReply => Answer::EchoReply,
+        IcmpResponseType::TimeExceeded => Answer::TimeExceeded,
+        IcmpResponseType::PortUnreachable => Answer::PortUnreachable,
+        IcmpResponseType::DestinationUnreachable => Answer::Unreachable,
+        IcmpResponseType::TcpReply { syn_ack: true } => Answer::TcpSynAck,
+        IcmpResponseType::TcpReply { syn_ack: false } => Answer::TcpRst,
+        IcmpResponseType::TooBig { .. } => return None,
+    })
+}
+
 /// One line of the log after the first. Hops count from 1, like TTLs; `probe`
 /// is the probe's number at its hop, from 0, as `HopStats::increment_sent`
 /// hands them out.
@@ -113,6 +129,21 @@ pub enum Event {
     Timeout {
         hop: u8,
         probe: u64,
+    },
+    /// The max-TTL canary sent every round to tell whether the target is
+    /// reachable. Written once it resolves: `from`, `kind`, `rtt_ms` when
+    /// something answered, only `flow` and `probe` on a timeout.
+    Canary {
+        flow: u16,
+        probe: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<IpAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<Answer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_ttl: Option<u8>,
     },
     /// A reverse lookup's answer; no name if there was none
     Name {
@@ -267,14 +298,8 @@ impl Recorder {
             return;
         };
         let hop = hop + 1;
-        let kind = match icmp_type {
-            IcmpResponseType::EchoReply => Answer::EchoReply,
-            IcmpResponseType::TimeExceeded => Answer::TimeExceeded,
-            IcmpResponseType::PortUnreachable => Answer::PortUnreachable,
-            IcmpResponseType::DestinationUnreachable => Answer::Unreachable,
-            IcmpResponseType::TcpReply { syn_ack: true } => Answer::TcpSynAck,
-            IcmpResponseType::TcpReply { syn_ack: false } => Answer::TcpRst,
-            IcmpResponseType::TooBig { .. } => return,
+        let Some(kind) = answer(*icmp_type) else {
+            return;
         };
         let hidden = hop <= usize::from(self.privacy_hops);
         self.write(Event::Reply {
@@ -289,6 +314,39 @@ impl Recorder {
                 false => ext.clone(),
             },
             nat: nat.map(|nat| self.show_nat(nat)),
+        });
+    }
+
+    pub fn canary_reply(
+        &self,
+        flow: u16,
+        probe: u64,
+        from: IpAddr,
+        kind: IcmpResponseType,
+        rtt: Duration,
+        reply_ttl: Option<u8>,
+    ) {
+        let Some(kind) = answer(kind) else {
+            return;
+        };
+        self.write(Event::Canary {
+            flow,
+            probe,
+            from: Some(from),
+            kind: Some(kind),
+            rtt_ms: Some(rtt.as_nanos() as f64 / 1e6),
+            reply_ttl,
+        });
+    }
+
+    pub fn canary_timeout(&self, flow: u16, probe: u64) {
+        self.write(Event::Canary {
+            flow,
+            probe,
+            from: None,
+            kind: None,
+            rtt_ms: None,
+            reply_ttl: None,
         });
     }
 
@@ -499,6 +557,71 @@ mod tests {
         assert_eq!(back.event, line.event);
         let reset: Line = serde_json::from_str(r#"{"t":3,"event":"reset"}"#).unwrap();
         assert_eq!(reset.event, Event::Reset);
+    }
+
+    #[test]
+    fn canary_events_record_the_target_heartbeat() {
+        let reply = Line {
+            t: 1.02,
+            event: Event::Canary {
+                flow: 0,
+                probe: 1,
+                from: Some("10.75.255.51".parse().unwrap()),
+                kind: Some(Answer::EchoReply),
+                rtt_ms: Some(0.33),
+                reply_ttl: Some(61),
+            },
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        assert_eq!(
+            text,
+            r#"{"t":1.02,"event":"canary","flow":0,"probe":1,"from":"10.75.255.51","kind":"echo_reply","rtt_ms":0.33,"reply_ttl":61}"#
+        );
+        let back: Line = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.event, reply.event);
+
+        let timeout = Line {
+            t: 2.0,
+            event: Event::Canary {
+                flow: 0,
+                probe: 1,
+                from: None,
+                kind: None,
+                rtt_ms: None,
+                reply_ttl: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&timeout).unwrap(),
+            r#"{"t":2.0,"event":"canary","flow":0,"probe":1}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn canary_events_are_replayed_without_touching_hop_stats() {
+        let path = log_path("canary");
+        let cli = ["mtr-ng", "-n", "--record"];
+        let cli = cli.into_iter().chain([path.to_str().unwrap(), "192.0.2.1"]);
+        let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
+        let probe = live.sent(0, 0);
+        live.apply_response(&reply(0, probe, "198.51.100.1".parse().unwrap()));
+        live.canary_reply(
+            0,
+            0,
+            "192.0.2.1".parse().unwrap(),
+            IcmpResponseType::EchoReply,
+            Duration::from_millis(3),
+            Some(64),
+        );
+        live.canary_timeout(0, 1);
+        live.recorder.as_ref().unwrap().flush();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(r#""event":"canary""#).count(), 2, "{text}");
+        let s = replay(&path).await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((s.hops[0].sent, s.hops[0].received), (1, 1));
+        assert_eq!(s.hops[1].sent, 0, "the canary is not a hop probe");
     }
 
     #[test]

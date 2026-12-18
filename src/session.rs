@@ -785,10 +785,16 @@ impl MtrSession {
         self.hops[index].record_timeout(Some(probe));
     }
 
+    /// Record that the max-TTL canary for round `probe` was sent in `flow`.
+    pub fn canary_sent(&mut self, flow: u16, probe: u64) {
+        if let Some(recorder) = &self.recorder {
+            recorder.canary_sent(flow, probe);
+        }
+    }
+
     /// Record the max-TTL canary's answer, for `--record` analysis.
     pub fn canary_reply(
         &mut self,
-        flow: u16,
         probe: u64,
         from: IpAddr,
         kind: IcmpResponseType,
@@ -796,14 +802,14 @@ impl MtrSession {
         reply_ttl: Option<u8>,
     ) {
         if let Some(recorder) = &self.recorder {
-            recorder.canary_reply(flow, probe, from, kind, rtt, reply_ttl);
+            recorder.canary_reply(probe, from, kind, rtt, reply_ttl);
         }
     }
 
     /// Record that the max-TTL canary got no answer in time.
-    pub fn canary_timeout(&mut self, flow: u16, probe: u64) {
+    pub fn canary_timeout(&mut self, probe: u64) {
         if let Some(recorder) = &self.recorder {
-            recorder.canary_timeout(flow, probe);
+            recorder.canary_timeout(probe);
         }
     }
 
@@ -863,7 +869,7 @@ impl MtrSession {
             Event::Reset => self.reset_statistics(),
             // The canary is only an availability heartbeat: the reopens it
             // caused are already in the hop events around it.
-            Event::Canary { .. } => {}
+            Event::CanarySent { .. } | Event::CanaryReply { .. } | Event::CanaryTimeout { .. } => {}
             Event::Start(_) => {}
         }
     }

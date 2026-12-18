@@ -81,9 +81,9 @@ enum Purpose {
     Hop { hop: usize, flow: u16, ordinal: u64 },
     /// A path MTU probe of `size` bytes
     PathMtu { ttl: u8, size: u16 },
-    /// The max-TTL canary checking the target is still reachable, sent once per
-    /// round in `flow` and numbered by the round as `probe`
-    Canary { flow: u16, probe: u64 },
+    /// The max-TTL canary checking the target is still reachable, numbered by
+    /// the round as `probe`
+    Canary { probe: u64 },
 }
 
 /// Consecutive timeouts of the current end hop, with the target still reachable,
@@ -149,7 +149,7 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                         mtu_answered(&session, ttl, size, &reply);
                         continue;
                     }
-                    Purpose::Canary { flow, probe: canary_probe } => {
+                    Purpose::Canary { probe: canary_probe } => {
                         // Only a real answer from the target means it is alive;
                         // Time Exceeded (path longer than max) or host unreachable
                         // do not.
@@ -162,7 +162,6 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                         );
                         debug!("Target canary: {:?} from {}", reply.kind, reply.source);
                         session.lock().unwrap().canary_reply(
-                            flow,
                             canary_probe,
                             reply.source,
                             reply.kind,
@@ -335,14 +334,15 @@ fn send_canary(
     let mut s = session.lock().unwrap();
     let ttl = s.args.max_hops;
     let size = s.args.psize;
+    s.canary_sent(flow, probe);
     match prober.send(target, ttl, flow, size) {
         Ok((seq, sent_at)) => {
-            let purpose = Purpose::Canary { flow, probe };
+            let purpose = Purpose::Canary { probe };
             track(&mut s, in_flight, seq, InFlight { sent_at, purpose });
         }
         Err(e) => {
             debug!("Sending the target canary failed: {e}");
-            s.canary_timeout(flow, probe);
+            s.canary_timeout(probe);
         }
     }
 }
@@ -409,9 +409,9 @@ fn expire(session: &Shared, in_flight: &mut HashMap<u16, InFlight>, timeout: Dur
                     pmtu.lost(size, ttl);
                 }
             }
-            Purpose::Canary { flow, probe } => {
+            Purpose::Canary { probe } => {
                 out.canary_lost = true;
-                s.canary_timeout(flow, probe);
+                s.canary_timeout(probe);
                 debug!("Target canary timed out");
             }
         }

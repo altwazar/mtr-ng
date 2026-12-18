@@ -60,7 +60,9 @@ pub struct MtrSession {
     pub hops: Vec<HopStats>,
     pub args: Args,
     pub resolver: TokioResolver,
-    pub num_hosts: usize, // TTLs probed each round (trimmed once the path end is known)
+    /// TTLs probed each round. Trimmed once the path end is known and grown back
+    /// to every TTL if the path lengthens past the old end.
+    pub num_hosts: usize,
     update_callback: Option<UpdateCallback>,
     /// How long a probe may stay unanswered before it counts as lost
     pub probe_timeout: Duration,
@@ -540,8 +542,10 @@ impl MtrSession {
     }
 
     /// Record a probe response in the hop table. An echo reply, Port Unreachable
-    /// (UDP's arrival) or Destination Unreachable marks the end of the path; higher
-    /// TTLs are no longer probed.
+    /// (UDP's arrival), Destination Unreachable or a TCP answer marks the end of
+    /// the path; higher TTLs are no longer probed. If a `TimeExceeded` then
+    /// arrives at that end hop, the path has grown past it, so every TTL is
+    /// probed again until the target answers anew.
     /// Returns false if the response refers to a hop outside the table.
     pub fn apply_response(&mut self, response: &ProbeResponse) -> bool {
         // Every field is named, so a new one has to be stored here too
@@ -561,9 +565,11 @@ impl MtrSession {
         let Some(hop) = self.hops.get_mut(index) else {
             return false;
         };
+        let mut reopen = false;
         match icmp_type {
             IcmpResponseType::TimeExceeded => {
                 hop.record_reply(ordinal, Some(addr), rtt);
+                reopen = index + 1 == self.num_hosts && hop.is_target;
             }
             IcmpResponseType::EchoReply
             | IcmpResponseType::PortUnreachable
@@ -586,6 +592,9 @@ impl MtrSession {
             // Only path MTU probes are large enough; the tracer hands these on.
             IcmpResponseType::TooBig { .. } => return true,
         }
+        if reopen {
+            self.reopen_path();
+        }
         self.hops[index].record_reply_details(addr, reply_ttl, ext.clone());
         // An echo reply or a TCP answer quotes nothing, so it shows no NAT either way.
         if !matches!(
@@ -599,6 +608,23 @@ impl MtrSession {
             self.hops[index].set_info(addr, &info);
         }
         true
+    }
+
+    /// Forget the known end of the path and probe every TTL again, so a route
+    /// that grew past the old end (or whose old end hop went silent) can be
+    /// mapped anew. Does nothing once every TTL is already being probed.
+    pub fn reopen_path(&mut self) {
+        if self.num_hosts >= self.hops.len() {
+            return;
+        }
+        // The old end hop may be a router now: forget the stale end markers and
+        // the TCP answer they carried, then probe the whole path again.
+        for hop in &mut self.hops {
+            hop.is_target = false;
+        }
+        self.tcp_state = None;
+        self.num_hosts = self.hops.len();
+        info!("Path changed; probing every TTL again");
     }
 
     /// What lookups found out about `addr` so far.
@@ -979,6 +1005,88 @@ mod tests {
         session.apply_response(&response(6, IcmpResponseType::EchoReply, [1, 1, 1, 1]));
         assert_eq!(session.num_hosts, 7);
         assert_eq!(session.display_hop_count(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_lengthened_route_reopens_the_path() {
+        let mut session = session_for(&["-n", "1.1.1.1"]).await;
+
+        // Target found at hop 2; higher TTLs reach it too, as in a first round
+        session.apply_response(&response(1, IcmpResponseType::EchoReply, [1, 1, 1, 1]));
+        session.apply_response(&response(2, IcmpResponseType::EchoReply, [1, 1, 1, 1]));
+        assert_eq!(session.num_hosts, 2);
+        assert!(session.hops[1].is_target);
+
+        // Route grew: hop 2 now answers as a router, not the target
+        session.apply_response(&response(1, IcmpResponseType::TimeExceeded, [10, 0, 0, 2]));
+        assert_eq!(session.num_hosts, 30, "probe every TTL again");
+        assert!(
+            session.hops.iter().all(|hop| !hop.is_target),
+            "stale target markers cleared"
+        );
+
+        // New path: routers at 1..4, target now at hop 5
+        for (hop, addr) in [
+            (0, [10, 0, 0, 1]),
+            (1, [10, 0, 0, 2]),
+            (2, [10, 0, 0, 3]),
+            (3, [10, 0, 0, 4]),
+        ] {
+            session.apply_response(&response(hop, IcmpResponseType::TimeExceeded, addr));
+        }
+        session.apply_response(&response(4, IcmpResponseType::EchoReply, [1, 1, 1, 1]));
+        session.apply_response(&response(5, IcmpResponseType::EchoReply, [1, 1, 1, 1]));
+        assert_eq!(session.num_hosts, 5);
+        assert!(session.hops[4].is_target);
+        assert_eq!(session.display_hop_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_lengthened_tcp_route_reopens_and_clears_the_port_state() {
+        let mut session = session_for(&["-n", "-P", "tcp", "1.1.1.1"]).await;
+
+        // Target at hop 2 answers SYN-ACK
+        session.apply_response(&response(
+            1,
+            IcmpResponseType::TcpReply { syn_ack: true },
+            [1, 1, 1, 1],
+        ));
+        assert_eq!(session.num_hosts, 2);
+        assert_eq!(session.tcp_port_state(), Some(TcpState::Open));
+
+        // Route grew: hop 2 now answers as a router, so the old answer is stale
+        session.apply_response(&response(1, IcmpResponseType::TimeExceeded, [10, 0, 0, 2]));
+        assert_eq!(session.num_hosts, 30);
+        assert!(!session.hops[1].is_target);
+        assert_eq!(session.tcp_port_state(), None, "stale TCP state cleared");
+
+        // Target re-appears at hop 4, now with RST
+        session.apply_response(&response(
+            3,
+            IcmpResponseType::TcpReply { syn_ack: false },
+            [1, 1, 1, 1],
+        ));
+        assert_eq!(session.num_hosts, 4);
+        assert!(session.hops[3].is_target);
+        assert_eq!(session.tcp_port_state(), Some(TcpState::Closed));
+        assert_eq!(session.notes_after(4), ["TCP port 443: closed (RST)"]);
+    }
+
+    #[tokio::test]
+    async fn reopen_path_is_idempotent() {
+        let mut session = session_for(&["-n", "-P", "tcp", "1.1.1.1"]).await;
+        session.apply_response(&response(
+            1,
+            IcmpResponseType::TcpReply { syn_ack: true },
+            [1, 1, 1, 1],
+        ));
+        assert_eq!(session.num_hosts, 2);
+        session.reopen_path();
+        assert_eq!(session.num_hosts, 30);
+        assert!(!session.hops[1].is_target);
+        assert_eq!(session.tcp_port_state(), None);
+        session.reopen_path();
+        assert_eq!(session.num_hosts, 30, "a second reopen changes nothing");
     }
 
     #[tokio::test]

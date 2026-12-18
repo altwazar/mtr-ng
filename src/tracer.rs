@@ -81,14 +81,20 @@ enum Purpose {
     Hop { hop: usize, flow: u16, ordinal: u64 },
     /// A path MTU probe of `size` bytes
     PathMtu { ttl: u8, size: u16 },
+    /// The max-TTL probe checking the target is still reachable
+    Canary,
 }
+
+/// Consecutive timeouts of the current end hop, with the target still reachable,
+/// before the whole path is probed again.
+const END_LOST_LIMIT: usize = 2;
 
 /// Remember a probe until its reply. Sequence numbers wrap: a hop probe still
 /// waiting under the same number never got an answer.
 fn track(s: &mut MtrSession, in_flight: &mut HashMap<u16, InFlight>, seq: u16, probe: InFlight) {
     match in_flight.insert(seq, probe).map(|old| old.purpose) {
         Some(Purpose::Hop { hop, ordinal, .. }) => s.lost(hop, ordinal),
-        Some(Purpose::PathMtu { .. }) | None => {}
+        Some(Purpose::PathMtu { .. }) | Some(Purpose::Canary) | None => {}
     }
 }
 
@@ -119,6 +125,10 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     let mut round = 0;
+    // The last max-TTL canary answer: is the target still reachable?
+    let mut canary_alive = false;
+    // How many probes to the current end hop have timed out without an answer
+    let mut end_lost = 0usize;
 
     loop {
         let sending = rounds.is_none_or(|n| round < n) || finish_discovery && discovering();
@@ -136,6 +146,19 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                 let (hop, flow, ordinal) = match probe.purpose {
                     Purpose::PathMtu { ttl, size } => {
                         mtu_answered(&session, ttl, size, &reply);
+                        continue;
+                    }
+                    Purpose::Canary => {
+                        // Only a real answer from the target means it is alive;
+                        // Time Exceeded (path longer than max) or host unreachable
+                        // do not.
+                        canary_alive = matches!(
+                            reply.kind,
+                            IcmpResponseType::EchoReply
+                                | IcmpResponseType::PortUnreachable
+                                | IcmpResponseType::TcpReply { .. }
+                        );
+                        debug!("Target canary: {:?} from {}", reply.kind, reply.source);
                         continue;
                     }
                     // A small probe can't be too big; let it time out
@@ -159,7 +182,11 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                 };
                 let (name, asn, ipmap, resolver) = {
                     let mut s = session.lock().unwrap();
+                    let at_end = hop + 1 == s.num_hosts;
                     s.apply_response(&response);
+                    if at_end {
+                        end_lost = 0;
+                    }
                     if let FlowPlan::Auto(mda) = &mut s.flow_plan {
                         mda.answered(flow, (hop + 1) as u8, reply.source);
                     }
@@ -189,11 +216,24 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                 };
                 send_round(&session, prober.as_mut(), target, flow, &mut in_flight);
                 send_mtu_probe(&session, prober.as_mut(), target, flow, round, &mut in_flight);
+                send_canary(&session, prober.as_mut(), target, flow, &mut in_flight);
                 round += 1;
                 debug!("Sent round {round}");
             }
             _ = sweep.tick() => {
-                expire(&session, &mut in_flight, timeout);
+                let expired = expire(&session, &mut in_flight, timeout);
+                if expired.canary_lost {
+                    canary_alive = false;
+                }
+                end_lost += expired.end_hop_lost;
+                // The end hop went silent while the target still answers a
+                // deeper TTL: the path grew past the old end (or the old end
+                // hop stopped answering), so probe the whole path again.
+                if end_lost >= END_LOST_LIMIT && canary_alive {
+                    session.lock().unwrap().reopen_path();
+                    end_lost = 0;
+                    canary_alive = false;
+                }
             }
         }
     }
@@ -266,6 +306,30 @@ fn send_mtu_probe(
     }
 }
 
+/// Send one max-TTL probe to tell whether the target is still reachable while
+/// the path is trimmed. Skipped when every TTL is already probed.
+fn send_canary(
+    session: &Shared,
+    prober: &mut dyn Prober,
+    target: IpAddr,
+    flow: u16,
+    in_flight: &mut HashMap<u16, InFlight>,
+) {
+    let mut s = session.lock().unwrap();
+    let max_ttl = s.args.max_hops;
+    if s.num_hosts >= usize::from(max_ttl) {
+        return;
+    }
+    let size = s.args.psize;
+    match prober.send(target, max_ttl, flow, size) {
+        Ok((seq, sent_at)) => {
+            let purpose = Purpose::Canary;
+            track(&mut s, in_flight, seq, InFlight { sent_at, purpose });
+        }
+        Err(e) => debug!("Sending the target canary failed: {e}"),
+    }
+}
+
 /// Hand the answer to a path MTU probe of `size` bytes to TTL `ttl` to the search.
 fn mtu_answered(session: &Shared, ttl: u8, size: u16, reply: &Reply) {
     debug!(
@@ -288,21 +352,36 @@ fn mtu_answered(session: &Shared, ttl: u8, size: u16, reply: &Reply) {
     s.notify();
 }
 
+/// What a sweep of expired probes found out, for the path-change check.
+#[derive(Default)]
+struct Expired {
+    /// How many probes to the current end hop timed out
+    end_hop_lost: usize,
+    /// The max-TTL canary timed out: the target did not answer it
+    canary_lost: bool,
+}
+
 /// Count probes that have waited longer than `timeout` as lost. A path MTU probe
 /// vanished, if the hop it went to answers small probes.
-fn expire(session: &Shared, in_flight: &mut HashMap<u16, InFlight>, timeout: Duration) {
+fn expire(session: &Shared, in_flight: &mut HashMap<u16, InFlight>, timeout: Duration) -> Expired {
     let now = Instant::now();
     let expired: Vec<Purpose> = in_flight
         .extract_if(|_, p| now.duration_since(p.sent_at) >= timeout)
         .map(|(_, probe)| probe.purpose)
         .collect();
     if expired.is_empty() {
-        return;
+        return Expired::default();
     }
     let mut s = session.lock().unwrap();
+    let mut out = Expired::default();
     for purpose in expired {
         match purpose {
-            Purpose::Hop { hop, ordinal, .. } => s.lost(hop, ordinal),
+            Purpose::Hop { hop, ordinal, .. } => {
+                s.lost(hop, ordinal);
+                if hop + 1 == s.num_hosts {
+                    out.end_hop_lost += 1;
+                }
+            }
             Purpose::PathMtu { ttl, size } => {
                 let answers = s
                     .hops
@@ -313,9 +392,14 @@ fn expire(session: &Shared, in_flight: &mut HashMap<u16, InFlight>, timeout: Dur
                     pmtu.lost(size, ttl);
                 }
             }
+            Purpose::Canary => {
+                out.canary_lost = true;
+                debug!("Target canary timed out");
+            }
         }
     }
     s.notify();
+    out
 }
 
 /// The origin AS of `addr`, then the AS's name if no other address asked for it.
@@ -401,6 +485,10 @@ mod tests {
         sizes: Arc<Mutex<Vec<u16>>>,
         /// What the target answers with when the path ends
         target_answer: IcmpResponseType,
+        /// Path to switch to after `switch_after` rounds (TTL-1 sends)
+        next_path: Option<Vec<Option<IpAddr>>>,
+        switch_after: usize,
+        rounds: usize,
         next_seq: u16,
         tx: mpsc::UnboundedSender<Reply>,
         rx: Option<mpsc::UnboundedReceiver<Reply>>,
@@ -419,10 +507,21 @@ mod tests {
                 black_hole: None,
                 sizes: Arc::default(),
                 target_answer: IcmpResponseType::EchoReply,
+                next_path: None,
+                switch_after: 0,
+                rounds: 0,
                 next_seq: 1,
                 tx,
                 rx: Some(rx),
             }
+        }
+
+        /// Change the path to `path` after `after_rounds` rounds, to mimic a
+        /// route that changes mid-trace.
+        fn switching_to(mut self, after_rounds: usize, path: Vec<Option<IpAddr>>) -> Self {
+            self.next_path = Some(path);
+            self.switch_after = after_rounds;
+            self
         }
     }
 
@@ -437,6 +536,14 @@ mod tests {
             self.sizes.lock().unwrap().push(size);
             if Some(ttl) == self.fail_ttl {
                 return Err(io::Error::other("network is unreachable"));
+            }
+            if ttl == 1 {
+                self.rounds += 1;
+                if self.rounds > self.switch_after {
+                    if let Some(path) = self.next_path.take() {
+                        self.path = path;
+                    }
+                }
             }
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -515,6 +622,60 @@ mod tests {
         (1..=11)
             .map(|n| if n == 4 { None } else { router(n) })
             .collect()
+    }
+
+    /// Like `trace_with`, with a given probe timeout so the canary sweep can
+    /// detect a silent end hop quickly.
+    async fn trace_timed(prober: FakeProber, cli: &[&str], timeout_ms: u64) -> MtrSession {
+        let cli = ["mtr-ng", "-n"].iter().chain(cli).chain(&["192.0.2.1"]);
+        let mut args = Args::parse_from(cli);
+        args.interval = 5;
+        let mut session = MtrSession::new(args).await.unwrap();
+        session.probe_timeout = Duration::from_millis(timeout_ms);
+        let shared = Arc::new(Mutex::new(session));
+        run(Arc::clone(&shared), Box::new(prober)).await.unwrap();
+        let session = shared.lock().unwrap().clone();
+        session
+    }
+
+    #[tokio::test]
+    async fn a_canary_reopens_a_path_whose_end_hop_went_silent() {
+        // Target at hop 2, then hop 2 goes silent and the target moves to hop 5
+        let before = vec![router(1)];
+        let after = vec![router(1), None, router(3), router(4)];
+        let prober = FakeProber::new(before).switching_to(1, after);
+        let s = trace_timed(prober, &["-c", "40"], 20).await;
+
+        assert_eq!(s.num_hosts, 5, "the canary reopened and found the new end");
+        assert!(s.hops[4].is_target);
+        assert_eq!(s.display_hop_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_canary_reopens_a_path_whose_end_hop_went_silent() {
+        // Same as the ICMP case, with -P tcp: a SYN-ACK from the canary means
+        // the target is alive and the path is reopened.
+        let before = vec![router(1)];
+        let after = vec![router(1), None, router(3), router(4)];
+        let mut prober = FakeProber::new(before).switching_to(1, after);
+        prober.target_answer = IcmpResponseType::TcpReply { syn_ack: true };
+        let s = trace_timed(prober, &["-c", "40", "-P", "tcp"], 20).await;
+
+        assert_eq!(s.num_hosts, 5);
+        assert!(s.hops[4].is_target);
+        assert_eq!(s.tcp_port_state(), Some(crate::session::TcpState::Open));
+    }
+
+    #[tokio::test]
+    async fn a_dead_target_does_not_reopen_the_path() {
+        // Target at hop 2, then every hop including the target goes silent
+        let before = vec![router(1)];
+        let after = vec![None; 30];
+        let prober = FakeProber::new(before).switching_to(1, after);
+        let s = trace_timed(prober, &["-c", "40"], 20).await;
+
+        assert_eq!(s.num_hosts, 2, "target is not answering, so stay trimmed");
+        assert_eq!(s.hops[2].sent, 1, "no extra probes past the old end");
     }
 
     #[tokio::test]

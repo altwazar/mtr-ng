@@ -56,7 +56,7 @@ The recording is a live trace from a home network, and `--privacy-hops 3` hides 
 
 ### Platforms and Protocols
 - **Platforms**: mtr-ng runs on macOS and Linux, on both without sudo for ICMP (see Privileges). Windows probes without administrator rights too, but has been tested only over loopback and has no release download yet; FreeBSD is only type-checked.
-- **IPv4 and IPv6**: a name with both kinds of address is traced over IPv6 when this machine has an IPv6 route, as a connection would be, else over IPv4; `-4` and `-6` choose. Probes are ICMP echo requests by default, or UDP datagrams to port 33434 and up with `-P udp`; `-P tcp` exits with an error for now. Hop names come from reverse DNS, which `-n` turns off.
+- **IPv4 and IPv6**: a name with both kinds of address is traced over IPv6 when this machine has an IPv6 route, as a connection would be, else over IPv4; `-4` and `-6` choose. Probes are ICMP echo requests by default, UDP datagrams to port 33434 and up with `-P udp`, or TCP SYN segments to `-p`/`--port` (443 by default) with `-P tcp`. A TCP SYN reaches the target on a closed or open port alike: the target's SYN-ACK means the port is open and its RST that it is closed, and the report notes which under the target hop, or that the port is filtered if nothing answered. TCP needs raw sockets (root or `CAP_NET_RAW`), like UDP on Linux. Hop names come from reverse DNS, which `-n` turns off.
 
 ## Installation
 
@@ -98,7 +98,7 @@ Homebrew and the `.deb` install completions for bash, zsh and fish, and the rele
 
 ### Privileges
 - **macOS**: runs as a normal user, through unprivileged ICMP sockets, without sudo.
-- **Linux**: ICMP works as a normal user through a ping socket when the user's group is in `net.ipv4.ping_group_range`, which systemd 243 and newer open to everyone. Check with `sysctl net.ipv4.ping_group_range`: `0 2147483647` allows all groups, `1 0` none. Ping sockets don't pass on MPLS labels or interfaces. Otherwise, and for `-P udp`, mtr-ng needs raw sockets, so root or `CAP_NET_RAW`. Either run it with `sudo`, or grant the capability to the installed binary once:
+- **Linux**: ICMP works as a normal user through a ping socket when the user's group is in `net.ipv4.ping_group_range`, which systemd 243 and newer open to everyone. Check with `sysctl net.ipv4.ping_group_range`: `0 2147483647` allows all groups, `1 0` none. Ping sockets don't pass on MPLS labels or interfaces, nor the errors about TCP probes. Otherwise, and for `-P udp` and `-P tcp`, mtr-ng needs raw sockets, so root or `CAP_NET_RAW`. Either run it with `sudo`, or grant the capability to the installed binary once:
   ```bash
   sudo setcap cap_net_raw+ep "$(readlink -f "$(which mtr-ng)")"
   # or, with checks and a test run:
@@ -108,7 +108,7 @@ Homebrew and the `.deb` install completions for bash, zsh and fish, and the rele
 
   However it gets them, mtr-ng opens its raw sockets first and then gives the privileges up before it resolves the target or reads a packet, as mtr's `mtr-packet` does: a capability-holding user ends up with no capabilities, and root keeps only the right to read files.
 - **FreeBSD**: has no unprivileged ICMP socket, so mtr-ng needs root: run it with `doas mtr-ng example.com` (from `security/doas`, with a rule in `/usr/local/etc/doas.conf` such as `permit :wheel cmd /usr/local/bin/mtr-ng`) or `sudo`. Or install it setuid root (`chown root:wheel` and `chmod u+s` on the binary): it opens its raw sockets and then becomes the user who ran it, before it does anything else. FreeBSD builds are type-checked in CI but have not been run yet.
-- **Windows**: runs as a normal user. mtr-ng sends its echo requests through Windows' ICMP API, as `tracert` does, and that API builds the packets itself: on Windows there are no flows (`--flows`), UDP probes, MPLS labels or `--pmtu`. There is no release download yet; build it with `cargo build --release`.
+- **Windows**: runs as a normal user. mtr-ng sends its echo requests through Windows' ICMP API, as `tracert` does, and that API builds the packets itself: on Windows there are no flows (`--flows`), UDP or TCP probes, MPLS labels or `--pmtu`. There is no release download yet; build it with `cargo build --release`.
 
 mtr-ng never falls back to fake data: if it can't probe, it exits with an error. Use `--simulate` for a demo without network access.
 
@@ -118,6 +118,9 @@ mtr-ng never falls back to fake data: if it can't probe, it exits with an error.
 ```bash
 # Standard trace with default columns
 mtr-ng google.com
+
+# Probe a TCP port with SYNs (needs raw sockets, like UDP on Linux)
+sudo mtr-ng -P tcp -p 443 google.com
 
 # Show all available metrics
 mtr-ng google.com --show-all
@@ -253,7 +256,7 @@ Counters let Prometheus work out any window: the loss at hop 5 over the last fiv
 ### Record and replay
 `--record PATH` writes what the trace sees as it happens, one JSON object per line: what was traced, from where and how, then each probe sent, each reply (from whom, its RTT, TTL and MPLS labels) or timeout, and each name and AS that arrived, stamped with the seconds since the start.
 ```json
-{"t":0.0,"event":"start","version":"0.6.2","start":"2026-10-29T21:40:49Z","source":"laptop","target":"1.1.1.1","target_addr":"1.1.1.1","protocol":"icmp","flows":"1","interval_ms":1000,"max_hops":30,"simulated":false}
+{"t":0.0,"event":"start","version":"0.6.2","start":"2026-10-29T21:40:49Z","source":"laptop","target":"1.1.1.1","target_addr":"1.1.1.1","protocol":"icmp","port":443,"flows":"1","interval_ms":1000,"max_hops":30,"simulated":false}
 {"t":1.005632,"event":"sent","hop":1,"flow":0,"probe":1}
 {"t":1.011853,"event":"reply","hop":1,"probe":1,"from":"192.168.1.1","kind":"time_exceeded","rtt_ms":6.221,"reply_ttl":64}
 {"t":1.0302,"event":"name","addr":"198.51.100.1","name":"core-1.isp.example"}

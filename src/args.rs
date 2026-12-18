@@ -14,7 +14,7 @@ pub enum ProbeProtocol {
     Icmp,
     /// UDP datagrams to port 33434 and up, one port per flow
     Udp,
-    /// TCP SYN probes (not implemented yet)
+    /// TCP SYN probes to --port (default 443)
     Tcp,
 }
 
@@ -285,9 +285,18 @@ pub struct Args {
     #[arg(long, alias = "force-simulate")]
     pub simulate: bool,
 
-    /// Probe protocol (tcp is not implemented yet)
+    /// Probe protocol: ICMP (default), UDP, or TCP SYN
     #[arg(short = 'P', long, value_enum, default_value = "icmp")]
     pub protocol: ProbeProtocol,
+
+    /// TCP destination port with -P tcp
+    #[arg(
+        short = 'p',
+        long,
+        default_value = "443",
+        value_parser = clap::value_parser!(u16).range(1..=65535)
+    )]
+    pub port: u16,
 
     /// Serve the statistics for Prometheus at http://ADDR/metrics while tracing. A
     /// bare port listens on 127.0.0.1. With --report and no --count, mtr-ng runs
@@ -489,7 +498,19 @@ mod tests {
         assert!(!args.show_all);
         assert!(!args.simulate);
         assert_eq!(args.protocol, ProbeProtocol::Icmp);
+        assert_eq!(args.port, 443, "TCP port defaults to 443");
         assert!(!args.quiet);
+    }
+
+    #[test]
+    fn tcp_port_takes_one_to_65535() {
+        let parse = |p: &str| Args::try_parse_from(["mtr-ng", "-P", "tcp", "-p", p, "example.com"]);
+        assert_eq!(parse("80").unwrap().port, 80);
+        assert_eq!(parse("65535").unwrap().port, 65535);
+        assert!(parse("0").is_err());
+        assert!(parse("65536").is_err());
+        let args = Args::try_parse_from(["mtr-ng", "-P", "tcp", "example.com"]).unwrap();
+        assert_eq!(args.port, 443);
     }
 
     #[test]

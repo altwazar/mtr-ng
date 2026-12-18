@@ -1147,6 +1147,10 @@ fn live_sends(session: &MtrSession) -> Vec<String> {
             "Probes: UDP datagrams go to {}, and the routers on the way answer them.",
             session.target_addr
         ),
+        (false, ProbeProtocol::Tcp) => format!(
+            "Probes: TCP SYN segments go to {}:{}, and the routers on the way answer them.",
+            session.target_addr, args.port
+        ),
         (false, _) => format!(
             "Probes: ICMP echo requests go to {}, and the routers on the way answer them.",
             session.target_addr

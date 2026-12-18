@@ -43,7 +43,7 @@ This guide covers development workflows, how probing works, CI, and releases for
   Never `sudo cargo run`: it leaves root-owned files in `target/` and `~/.cargo`. To skip sudo, install a copy and give it the capability with `scripts/setup-capabilities.sh`. A capability on `target/debug/mtr-ng` is wiped by the next build.
 - **Simulation** (`--simulate`) produces fake data for UI work and demos. mtr-ng never falls back to it on its own: if it can't probe, it exits with an error.
 
-ICMP and UDP over IPv4 and IPv6 are implemented; `-P tcp` exits with an error. `just netlab` traces Linux paths from a Mac, with ECMP, NAT and IPv6 (TESTING.md).
+ICMP, UDP and TCP over IPv4 and IPv6 are implemented. TCP sends raw SYN segments to `-p`/`--port` and reads the routers' errors from a raw ICMP socket and the target's SYN-ACK or RST from a raw TCP socket, so it needs root or `CAP_NET_RAW`. `just netlab` traces Linux paths from a Mac, with ECMP, NAT and IPv6 (TESTING.md).
 
 ## How a Trace Works
 

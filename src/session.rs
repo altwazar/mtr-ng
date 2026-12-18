@@ -28,6 +28,28 @@ use tracing::{debug, info, warn};
 /// Rounds in report mode when `--count` is not given (same as mtr).
 pub const DEFAULT_REPORT_CYCLES: usize = 10;
 
+/// What the target said about the TCP port probed with `-P tcp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpState {
+    /// The target answered with SYN-ACK: the port is open
+    Open,
+    /// The target answered with RST: the port is closed
+    Closed,
+    /// Nothing answered from the target: the port is filtered or dropped
+    Filtered,
+}
+
+impl TcpState {
+    /// Short name for reports and JSON
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Filtered => "filtered",
+        }
+    }
+}
+
 /// Called when the session changes, so the TUI can redraw
 pub type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -62,6 +84,8 @@ pub struct MtrSession {
     pub recorder: Option<Arc<Recorder>>,
     /// With `--replay`, the first line of the log
     pub replayed: Option<record::Start>,
+    /// What the target said about the TCP port (`-P tcp`): open or closed
+    tcp_state: Option<TcpState>,
 }
 
 /// How each round picks its flow
@@ -169,6 +193,7 @@ impl MtrSession {
             flow_plan,
             recorder,
             replayed: None,
+            tcp_state: None,
         })
     }
 
@@ -197,7 +222,43 @@ impl MtrSession {
                 .mda()
                 .and_then(|mda| mda.note(hop, self.last_ttl())),
         );
+        if let Some(note) = self.tcp_note(hop) {
+            notes.push(note);
+        }
         notes
+    }
+
+    /// What the target said about the TCP port, under the target's hop.
+    fn tcp_note(&self, hop: u8) -> Option<String> {
+        let state = self.tcp_state?;
+        let target = self.hops.iter().find(|h| h.is_target)?.hop;
+        if hop != target {
+            return None;
+        }
+        let what = match state {
+            TcpState::Open => "open (SYN-ACK)",
+            TcpState::Closed => "closed (RST)",
+            TcpState::Filtered => "filtered (no answer)",
+        };
+        Some(format!("TCP port {}: {}", self.args.port, what))
+    }
+
+    /// What the target said about the TCP port with `-P tcp`: open or closed from
+    /// its answer, or filtered when no answer ever came from it.
+    pub fn tcp_port_state(&self) -> Option<TcpState> {
+        if self.args.protocol != ProbeProtocol::Tcp {
+            return None;
+        }
+        if self.tcp_state.is_some() {
+            return self.tcp_state;
+        }
+        if self.hops.iter().any(|hop| hop.in_flight() > 0) {
+            return None;
+        }
+        self.hops
+            .iter()
+            .any(|hop| hop.sent > 0)
+            .then_some(TcpState::Filtered)
     }
 
     /// Where the quotes start to show a NAT, or another one than before: under
@@ -239,7 +300,7 @@ impl MtrSession {
             if self.args.pmtu {
                 self.pmtu = Some(PathMtu::new(1500, self.target_addr.is_ipv6()));
             }
-            return Ok(Box::new(SimProber::new()));
+            return Ok(Box::new(SimProber::new(self.args.protocol)));
         }
         if !probe::routable(self.target_addr) {
             let family = if self.target_addr.is_ipv6() {
@@ -254,7 +315,8 @@ impl MtrSession {
         let engine = probe::IcmpApi::new(self.target_addr);
         #[cfg(not(windows))]
         let engine = {
-            let engine = probe::ProbeEngine::new(self.target_addr, self.args.protocol)?;
+            let engine =
+                probe::ProbeEngine::new(self.target_addr, self.args.protocol, self.args.port)?;
             if self.args.pmtu {
                 engine.set_dont_fragment()?;
                 let start = probe::interface_mtu(self.target_addr).unwrap_or(1500);
@@ -505,9 +567,17 @@ impl MtrSession {
             }
             IcmpResponseType::EchoReply
             | IcmpResponseType::PortUnreachable
-            | IcmpResponseType::DestinationUnreachable => {
+            | IcmpResponseType::DestinationUnreachable
+            | IcmpResponseType::TcpReply { .. } => {
                 hop.record_reply(ordinal, Some(addr), rtt);
                 hop.mark_as_target();
+                if let IcmpResponseType::TcpReply { syn_ack } = icmp_type {
+                    self.tcp_state = Some(if syn_ack {
+                        TcpState::Open
+                    } else {
+                        TcpState::Closed
+                    });
+                }
                 if index + 1 < self.num_hosts {
                     info!("Path ends at hop {} ({})", index + 1, addr);
                     self.num_hosts = index + 1;
@@ -517,8 +587,11 @@ impl MtrSession {
             IcmpResponseType::TooBig { .. } => return true,
         }
         self.hops[index].record_reply_details(addr, reply_ttl, ext.clone());
-        // An echo reply quotes nothing, so it shows no NAT either way.
-        if icmp_type != IcmpResponseType::EchoReply {
+        // An echo reply or a TCP answer quotes nothing, so it shows no NAT either way.
+        if !matches!(
+            icmp_type,
+            IcmpResponseType::EchoReply | IcmpResponseType::TcpReply { .. }
+        ) {
             self.hops[index].set_nat(addr, nat);
         }
         if !self.is_hidden(index + 1) {
@@ -923,6 +996,40 @@ mod tests {
             session.hops[4].received, 1,
             "an unreachable reply is still a reply"
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_reply_marks_the_target_open_or_closed() {
+        let mut session = session_for(&["-n", "-P", "tcp", "1.1.1.1"]).await;
+        assert_eq!(session.tcp_port_state(), None, "nothing sent yet");
+        session.apply_response(&response(2, IcmpResponseType::TimeExceeded, [10, 0, 0, 3]));
+        session.apply_response(&response(
+            3,
+            IcmpResponseType::TcpReply { syn_ack: true },
+            [1, 1, 1, 1],
+        ));
+        assert_eq!(session.tcp_port_state(), Some(TcpState::Open));
+        assert!(session.hops[3].is_target);
+        assert_eq!(session.num_hosts, 4);
+        assert_eq!(session.notes_after(4), ["TCP port 443: open (SYN-ACK)"]);
+
+        let mut closed = session_for(&["-n", "-P", "tcp", "-p", "80", "1.1.1.1"]).await;
+        closed.apply_response(&response(
+            1,
+            IcmpResponseType::TcpReply { syn_ack: false },
+            [1, 1, 1, 1],
+        ));
+        assert_eq!(closed.tcp_port_state(), Some(TcpState::Closed));
+        assert_eq!(closed.notes_after(2), ["TCP port 80: closed (RST)"]);
+
+        // No answer from the target, and probes timed out, reads as filtered
+        let mut filtered = session_for(&["-n", "-P", "tcp", "1.1.1.1"]).await;
+        filtered.sent(0, 0);
+        filtered.lost(0, 0);
+        assert_eq!(filtered.tcp_port_state(), Some(TcpState::Filtered));
+
+        let icmp = session_for(&["-n", "1.1.1.1"]).await;
+        assert_eq!(icmp.tcp_port_state(), None, "not probing with TCP");
     }
 
     #[tokio::test]

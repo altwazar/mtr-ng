@@ -50,12 +50,14 @@ best\:"Best (minimum) RTT"
 worst\:"Worst (maximum) RTT"
 stdev\:"Standard deviation of the RTT"
 graph\:"RTT sparkline graph"))' \
-'-P+[Probe protocol (tcp is not implemented yet)]:PROTOCOL:((icmp\:"ICMP Echo (ping) - default and most common"
+'-P+[Probe protocol\: ICMP (default), UDP, or TCP SYN]:PROTOCOL:((icmp\:"ICMP Echo (ping) - default and most common"
 udp\:"UDP datagrams to port 33434 and up, one port per flow"
-tcp\:"TCP SYN probes (not implemented yet)"))' \
-'--protocol=[Probe protocol (tcp is not implemented yet)]:PROTOCOL:((icmp\:"ICMP Echo (ping) - default and most common"
+tcp\:"TCP SYN probes to --port (default 443)"))' \
+'--protocol=[Probe protocol\: ICMP (default), UDP, or TCP SYN]:PROTOCOL:((icmp\:"ICMP Echo (ping) - default and most common"
 udp\:"UDP datagrams to port 33434 and up, one port per flow"
-tcp\:"TCP SYN probes (not implemented yet)"))' \
+tcp\:"TCP SYN probes to --port (default 443)"))' \
+'-p+[TCP destination port with -P tcp]:PORT:_default' \
+'--port=[TCP destination port with -P tcp]:PORT:_default' \
 '--metrics=[Serve the statistics for Prometheus at http\://ADDR/metrics while tracing. A bare port listens on 127.0.0.1. With --report and no --count, mtr-ng runs until stopped, then prints the report]:[ADDR:]PORT:_default' \
 '(--replay)--record=[Write what the trace sees to PATH as it happens, one JSON object per line, for --replay. PATH must not exist yet]:PATH:_files' \
 '(--simulate -c --count -i --interval -M --max-hops -s --psize -4 -6 --flows --pmtu -P --protocol)--replay=[Play back a --record log instead of probing\: in the TUI at the pace it was recorded (see --replay-speed), with --report all at once. Sends nothing]:PATH:_files' \

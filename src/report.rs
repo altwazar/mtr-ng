@@ -8,6 +8,7 @@ use crate::pmtu::PathMtu;
 use crate::privacy::{self, show};
 use crate::probe::Nat;
 use crate::record::Replay;
+use crate::session::TcpState;
 use crate::tracer::Trace;
 use crate::{metrics, topology, HopStats, MtrSession, Result};
 use serde_json::{json, Value};
@@ -595,6 +596,12 @@ pub async fn run_report(mut session: MtrSession, replay: Option<Replay>) -> Resu
                 if let Some(mda) = session.flow_plan.mda() {
                     report["report"]["mda"] = json_mda(mda, session.last_ttl());
                 }
+                if let Some(state) = session.tcp_port_state() {
+                    report["report"]["mtr"]["tcp"] = json!({
+                        "port": args.port,
+                        "state": state.name(),
+                    });
+                }
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
             Format::GeoJson => {
@@ -670,6 +677,13 @@ pub async fn run_report(mut session: MtrSession, replay: Option<Replay>) -> Resu
         pmtu.summary(target_hop)
             .iter()
             .for_each(|line| println!("{line}"));
+    }
+    if session.tcp_port_state() == Some(TcpState::Filtered) {
+        println!();
+        println!(
+            "TCP port {}: filtered (no answer from the target)",
+            args.port
+        );
     }
     Ok(())
 }

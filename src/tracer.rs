@@ -281,7 +281,8 @@ fn mtu_answered(session: &Shared, ttl: u8, size: u16, reply: &Reply) {
         IcmpResponseType::TooBig { mtu } => pmtu.too_big(size, reply.source, hop, mtu),
         IcmpResponseType::TimeExceeded
         | IcmpResponseType::EchoReply
-        | IcmpResponseType::PortUnreachable => pmtu.arrived(size, ttl),
+        | IcmpResponseType::PortUnreachable
+        | IcmpResponseType::TcpReply { .. } => pmtu.arrived(size, ttl),
         IcmpResponseType::DestinationUnreachable => {}
     }
     s.notify();
@@ -398,6 +399,8 @@ mod tests {
         black_hole: Option<(u8, u16)>,
         /// The size of every probe sent
         sizes: Arc<Mutex<Vec<u16>>>,
+        /// What the target answers with when the path ends
+        target_answer: IcmpResponseType,
         next_seq: u16,
         tx: mpsc::UnboundedSender<Reply>,
         rx: Option<mpsc::UnboundedReceiver<Reply>>,
@@ -415,6 +418,7 @@ mod tests {
                 narrow: None,
                 black_hole: None,
                 sizes: Arc::default(),
+                target_answer: IcmpResponseType::EchoReply,
                 next_seq: 1,
                 tx,
                 rx: Some(rx),
@@ -454,7 +458,7 @@ mod tests {
                 (None, Some(router)) => {
                     router.map(|source| (IcmpResponseType::TimeExceeded, source))
                 }
-                (None, None) => Some((IcmpResponseType::EchoReply, dst)),
+                (None, None) => Some((self.target_answer, dst)),
             };
             if let Some((kind, source)) = answer {
                 let hops = ttl.min(self.path.len() as u8 + 1);
@@ -536,6 +540,19 @@ mod tests {
             s.hops[12].sent, 1,
             "TTLs past the target only in the first round"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tcp_target_reply_ends_the_path_and_sets_the_port_state() {
+        use crate::session::TcpState;
+        let mut prober = FakeProber::new(twelve_hop_path());
+        prober.target_answer = IcmpResponseType::TcpReply { syn_ack: true };
+        let s = trace_with(prober, &["-c", "3", "-P", "tcp"]).await;
+
+        assert_eq!(s.display_hop_count(), 12);
+        assert!(s.hops[11].is_target);
+        assert_eq!(s.tcp_port_state(), Some(TcpState::Open));
+        assert_eq!(s.notes_after(12), ["TCP port 443: open (SYN-ACK)"]);
     }
 
     #[tokio::test]

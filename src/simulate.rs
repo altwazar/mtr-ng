@@ -2,6 +2,7 @@
 //! as the real engine, so a simulated trace runs through the real probing loop
 //! (flows, timeouts, loss) without sockets or privileges.
 
+use crate::args::ProbeProtocol;
 use crate::geo::{GeoFix, GeoSource};
 use crate::icmp_ext::{Extensions, Interface, MplsLabel, Role};
 use crate::probe::{IcmpResponseType, Nat, Prober, Reply};
@@ -185,25 +186,21 @@ pub fn names() -> impl Iterator<Item = (IpAddr, String)> {
 
 /// Answers probes along `PATH`, each after its RTT.
 pub struct SimProber {
+    protocol: ProbeProtocol,
     next_seq: u16,
     tx: mpsc::UnboundedSender<Reply>,
     rx: Option<mpsc::UnboundedReceiver<Reply>>,
 }
 
 impl SimProber {
-    pub fn new() -> Self {
+    pub fn new(protocol: ProbeProtocol) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
+            protocol,
             next_seq: 0,
             tx,
             rx: Some(rx),
         }
-    }
-}
-
-impl Default for SimProber {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -251,7 +248,11 @@ impl Prober for SimProber {
                 ))
             }
             None => Some((
-                IcmpResponseType::EchoReply,
+                // A simulated TCP trace reaches an open port
+                match self.protocol {
+                    ProbeProtocol::Tcp => IcmpResponseType::TcpReply { syn_ack: true },
+                    _ => IcmpResponseType::EchoReply,
+                },
                 dst,
                 TARGET_RTT_MS,
                 64 - PATH.len() as u8 - PATH[PATH.len() - 1].detour,
@@ -341,5 +342,37 @@ mod tests {
 
         assert_eq!(s.hops[5].received, 0, "silent router");
         assert_eq!(s.hops[5].loss_percent, 100.0);
+    }
+
+    #[tokio::test]
+    async fn a_simulated_tcp_trace_reaches_an_open_port() {
+        let args = Args::parse_from([
+            "mtr-ng",
+            "--simulate",
+            "-c",
+            "3",
+            "-i",
+            "5",
+            "-P",
+            "tcp",
+            "192.0.2.80",
+        ]);
+        let mut session = MtrSession::new(args).await.unwrap();
+        session.probe_timeout = Duration::from_millis(200);
+        let prober = session.open_probe_engine().unwrap();
+        let shared = Arc::new(Mutex::new(session));
+        tracer::run(Arc::clone(&shared), prober).await.unwrap();
+        let s = shared.lock().unwrap().clone();
+
+        assert!(s.hops[PATH.len()].is_target);
+        assert_eq!(
+            s.tcp_port_state(),
+            Some(crate::session::TcpState::Open),
+            "the simulated port answers with SYN-ACK"
+        );
+        assert_eq!(
+            s.notes_after(PATH.len() as u8 + 1),
+            ["TCP port 443: open (SYN-ACK)"]
+        );
     }
 }

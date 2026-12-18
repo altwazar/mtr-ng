@@ -1,8 +1,8 @@
-use anyhow::{bail, Context};
+use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use mtr_ng::{
-    args::ProbeProtocol, privileges, probe, record::Replay, report::run_report,
-    ui::run_interactive, Args, MtrSession, Result,
+    privileges, probe, record::Replay, report::run_report, ui::run_interactive, Args, MtrSession,
+    Result,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -18,7 +18,7 @@ fn main() -> Result<()> {
             .exit();
     }
     if !args.simulate && args.replay.is_none() {
-        probe::open_raw_sockets();
+        probe::open_raw_sockets(args.protocol);
     }
     privileges::give_up_setuid()?;
     init_logging(&args)?;
@@ -33,10 +33,6 @@ async fn run(args: Args) -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     info!("Target: {}", args.target);
-
-    if args.protocol == ProbeProtocol::Tcp {
-        bail!("--protocol tcp is not implemented yet; use icmp or udp");
-    }
 
     let replay = match &args.replay {
         Some(path) => Some(Replay::open(path).await?),

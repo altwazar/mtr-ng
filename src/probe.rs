@@ -1,9 +1,9 @@
 //! Probe engine for MTR-NG
 //!
-//! Sends ICMP or ICMPv6 echo requests, or UDP datagrams, with a chosen TTL or hop
-//! limit and delivers the replies, each timestamped by a dedicated receive thread
-//! the moment it arrives. Matching replies to probes and deciding when a probe is
-//! lost happen in `tracer`.
+//! Sends ICMP or ICMPv6 echo requests, UDP datagrams, or TCP SYN segments, with a
+//! chosen TTL or hop limit and delivers the replies, each timestamped by a dedicated
+//! receive thread the moment it arrives. Matching replies to probes and deciding
+//! when a probe is lost happen in `tracer`.
 
 use std::{
     collections::HashMap,
@@ -62,7 +62,22 @@ const UDP_PORT: u16 = 33434;
 /// UDP probe payload after the two bytes that set the checksum
 const UDP_PAYLOAD: &[u8] = b"mtr-ng";
 
-/// Types of ICMP responses we care about
+/// Transport protocol numbers, for the checksum's pseudo-header
+const UDP_PROTOCOL: u8 = 17;
+const TCP_PROTOCOL: u8 = 6;
+
+/// TCP flag bits (RFC 9293)
+const TCP_FLAG_SYN: u8 = 0x02;
+const TCP_FLAG_RST: u8 = 0x04;
+const TCP_FLAG_ACK: u8 = 0x10;
+
+/// First source port of our TCP probes, below the ephemeral range (32768 and up)
+/// so the kernel's own sockets rarely hold one; flow `f` uses `base + f`, and
+/// `open_tcp_sender` picks a base in this range.
+const TCP_SOURCE_PORT: u16 = 24000;
+const TCP_SOURCE_PORT_END: u16 = 32768 - MAX_FLOWS - 1;
+
+/// Types of responses we care about
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IcmpResponseType {
     EchoReply,
@@ -74,6 +89,10 @@ pub enum IcmpResponseType {
     /// Needed, Packet Too Big); its next link takes `mtu` bytes, 0 if it didn't say
     TooBig {
         mtu: u16,
+    },
+    /// The target answered a TCP SYN probe: SYN-ACK (port open) or RST (closed)
+    TcpReply {
+        syn_ack: bool,
     },
 }
 
@@ -158,6 +177,13 @@ enum Quoted {
         dst_port: u16,
         checksum: u16,
     },
+    /// The first 8 bytes of a TCP header, quoted in an error (src port, dst port,
+    /// sequence number); the probe's identity is the sequence number
+    Tcp {
+        src_port: u16,
+        dst_port: u16,
+        seq: u16,
+    },
 }
 
 /// What an error quotes of a probe besides what identifies it, which shows a
@@ -170,6 +196,15 @@ struct Quote {
     checksum: u16,
 }
 
+/// Source and destination ports of our TCP SYN probes
+#[derive(Debug, Clone, Copy)]
+struct TcpPorts {
+    /// Source port of flow 0; flow `f` uses `first_src_port + f`
+    first_src_port: u16,
+    /// Destination port of every probe
+    dst_port: u16,
+}
+
 /// Which quoted probes are ours, and their sequence numbers
 #[derive(Debug, Clone)]
 struct Ours {
@@ -177,6 +212,8 @@ struct Ours {
     packet_id: u16,
     /// Source port of our UDP probes, when probing with UDP
     udp_port: Option<u16>,
+    /// Ports of our TCP probes, when probing with TCP
+    tcp: Option<TcpPorts>,
     /// The address probes leave from, if known
     source: Option<IpAddr>,
     /// Quoted sources other than `source` that are this machine's all the same
@@ -189,6 +226,7 @@ impl Ours {
         Self {
             packet_id,
             udp_port,
+            tcp: None,
             source,
             local: HashMap::new(),
         }
@@ -196,8 +234,8 @@ impl Ours {
 
     /// The sequence number of `probe` if it is ours, and what a NAT did to it.
     fn seq(&mut self, probe: Quoted, quote: Option<Quote>) -> Option<(u16, Option<Nat>)> {
-        match (probe, self.udp_port) {
-            (Quoted::Echo { id, seq }, None) => {
+        match probe {
+            Quoted::Echo { id, seq } if self.udp_port.is_none() && self.tcp.is_none() => {
                 let flow = id.wrapping_sub(self.packet_id);
                 if flow >= MAX_FLOWS {
                     return None;
@@ -215,14 +253,12 @@ impl Ours {
                 };
                 Some((seq, nat))
             }
-            (
-                Quoted::Udp {
-                    src_port,
-                    dst_port,
-                    checksum,
-                },
-                Some(port),
-            ) => {
+            Quoted::Udp {
+                src_port,
+                dst_port,
+                checksum,
+            } if self.udp_port.is_some() => {
+                let port = self.udp_port?;
                 if dst_port.wrapping_sub(UDP_PORT) >= MAX_FLOWS {
                     return None;
                 }
@@ -235,6 +271,24 @@ impl Ours {
                         Some((seq, Some(Nat::Source(from))))
                     }
                 }
+            }
+            Quoted::Tcp {
+                src_port,
+                dst_port,
+                seq,
+            } => {
+                let tcp = self.tcp?;
+                if dst_port != tcp.dst_port {
+                    return None;
+                }
+                let flow = src_port.wrapping_sub(tcp.first_src_port);
+                if flow >= MAX_FLOWS {
+                    return None;
+                }
+                // An error quotes only the TCP header's first 8 bytes, not its
+                // checksum, so only the quoted source can reveal a NAT.
+                let nat = self.translated(quote).map(Nat::Source);
+                Some((seq, nat))
             }
             _ => None,
         }
@@ -290,9 +344,10 @@ enum SocketKind {
     Ping,
 }
 
-/// Prober for one address family. Sends ICMP echo requests or UDP datagrams and
-/// reads the answers from an ICMP socket: raw, or without privileges an
-/// unprivileged datagram socket (macOS) or a ping socket (Linux, ICMP only).
+/// Prober for one address family. Sends ICMP echo requests, UDP datagrams or TCP
+/// SYN segments and reads the answers from an ICMP socket: raw, or without
+/// privileges an unprivileged datagram socket (macOS) or a ping socket (Linux,
+/// ICMP only). A TCP probe's own answers come from the target on a raw TCP socket.
 pub struct ProbeEngine {
     next_seq: u16,
     socket: Arc<Socket>,
@@ -302,6 +357,7 @@ pub struct ProbeEngine {
     #[cfg(target_os = "linux")]
     kind: SocketKind,
     udp: Option<UdpSender>,
+    tcp: Option<TcpSender>,
     replies: Option<mpsc::UnboundedReceiver<Reply>>,
     stop: Arc<AtomicBool>,
 }
@@ -314,11 +370,24 @@ struct UdpSender {
     port: u16,
 }
 
+/// The raw socket TCP SYN probes leave from, which also receives the target's
+/// SYN-ACK or RST, and the ports that tell our probes apart
+struct TcpSender {
+    socket: Arc<Socket>,
+    source: IpAddr,
+    /// Source port of flow 0; flow `f` uses `source_port + f`
+    source_port: u16,
+    dest_port: u16,
+}
+
 impl ProbeEngine {
-    /// Open the sockets for probing `target` with `protocol` and start receiving.
-    pub fn new(target: IpAddr, protocol: ProbeProtocol) -> Result<Self> {
+    /// Open the sockets for probing `target` with `protocol` (and TCP port `port`)
+    /// and start receiving.
+    pub fn new(target: IpAddr, protocol: ProbeProtocol, port: u16) -> Result<Self> {
         let ipv6 = target.is_ipv6();
-        let (socket, kind, kernel_ident) = open_icmp_socket(ipv6)?;
+        // TCP needs raw sockets for both the routers' errors and the target's answer
+        let raw_icmp = protocol == ProbeProtocol::Tcp;
+        let (socket, kind, kernel_ident) = open_icmp_socket(ipv6, raw_icmp)?;
         tracing::info!(
             "Using a {kind:?} ICMP{} socket",
             if ipv6 { "v6" } else { "" }
@@ -329,20 +398,40 @@ impl ProbeEngine {
         let udp = match protocol {
             ProbeProtocol::Icmp => None,
             ProbeProtocol::Udp => Some(open_udp_sender(target, kind)?),
-            ProbeProtocol::Tcp => return Err(anyhow!("TCP probes are not implemented yet")),
+            ProbeProtocol::Tcp => None,
+        };
+        let tcp = match protocol {
+            ProbeProtocol::Tcp => Some(open_tcp_sender(target, port)?),
+            _ => None,
         };
 
         // A ping socket's probes all carry the identifier the kernel gave it.
         let packet_id = kernel_ident.unwrap_or(std::process::id() as u16);
-        let source = match &udp {
-            Some(udp) => Some(udp.source),
-            None => source_address(target).ok(),
+        let source = match (&udp, &tcp) {
+            (Some(udp), _) => Some(udp.source),
+            (_, Some(tcp)) => Some(tcp.source),
+            _ => source_address(target).ok(),
         };
-        let ours = Ours::new(packet_id, udp.as_ref().map(|udp| udp.port), source);
+        let mut ours = Ours::new(packet_id, udp.as_ref().map(|udp| udp.port), source);
+        ours.tcp = tcp.as_ref().map(|tcp| TcpPorts {
+            first_src_port: tcp.source_port,
+            dst_port: tcp.dest_port,
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::unbounded_channel();
         let socket = Arc::new(socket);
-        spawn_receiver(Arc::clone(&socket), kind, ipv6, ours, tx, &stop)?;
+        spawn_receiver(Arc::clone(&socket), kind, ipv6, ours, tx.clone(), &stop)?;
+        if let Some(tcp) = &tcp {
+            spawn_tcp_receiver(
+                Arc::clone(&tcp.socket),
+                ipv6,
+                tcp.source_port,
+                tcp.dest_port,
+                target,
+                tx,
+                &stop,
+            )?;
+        }
 
         Ok(Self {
             // Random start so concurrent instances don't walk the same sequence numbers.
@@ -353,6 +442,7 @@ impl ProbeEngine {
             #[cfg(target_os = "linux")]
             kind,
             udp,
+            tcp,
             replies: Some(rx),
             stop,
         })
@@ -362,8 +452,9 @@ impl ProbeEngine {
     /// narrow answers instead of fragmenting. Linux is told to ignore the path MTU
     /// it has cached, which would refuse larger probes before they leave.
     pub fn set_dont_fragment(&self) -> Result<()> {
-        let sockets =
-            std::iter::once(&*self.socket).chain(self.udp.as_ref().map(|udp| &udp.socket));
+        let sockets = std::iter::once(&*self.socket)
+            .chain(self.udp.as_ref().map(|udp| &udp.socket))
+            .chain(self.tcp.as_ref().map(|tcp| &*tcp.socket));
         for socket in sockets {
             if let Err(e) = dont_fragment(socket, self.ipv6) {
                 if self.ipv6 && self.udp.is_none() {
@@ -393,6 +484,28 @@ impl Prober for ProbeEngine {
         debug_assert!(flow < MAX_FLOWS);
         debug_assert_eq!(dst.is_ipv6(), self.ipv6, "one engine probes one family");
         let seq = self.alloc_seq();
+        // TCP probes carry their identity in the sequence number; size is ignored,
+        // since a SYN with a payload is unusual and can be dropped.
+        if let Some(tcp) = &self.tcp {
+            let src_port = tcp.source_port + flow;
+            let packet = tcp_syn(tcp.source, dst, src_port, tcp.dest_port, seq);
+            if self.ipv6 {
+                tcp.socket.set_unicast_hops_v6(ttl.into())?;
+            } else {
+                tcp.socket.set_ttl_v4(ttl.into())?;
+            }
+            let to: SocketAddr = match dst {
+                IpAddr::V4(_) => SocketAddr::new(dst, 0),
+                IpAddr::V6(v6) => labelled(v6, flow_label(self.packet_id, flow)).into(),
+            };
+            let sent_at = Instant::now();
+            tcp.socket.send_to(&packet, &to.into())?;
+            tracing::debug!(
+                "Sent TCP SYN probe to {dst}:{}: ttl={ttl}, flow={flow}, seq={seq}",
+                tcp.dest_port
+            );
+            return Ok((seq, sent_at));
+        }
         // Bytes after the IP header and the ICMP or UDP header
         let ip_header = if self.ipv6 { 40 } else { 20 };
         let padded = |minimum: usize| usize::from(size).saturating_sub(ip_header + 8).max(minimum);
@@ -501,6 +614,106 @@ fn spawn_receiver(
     Ok(())
 }
 
+/// Start a thread that reads the raw TCP socket for the target's answers to our
+/// SYN probes: SYN-ACK (port open) or RST (closed). They come from the target,
+/// addressed to one of the flow source ports, with ack = our sequence + 1.
+fn spawn_tcp_receiver(
+    socket: Arc<Socket>,
+    ipv6: bool,
+    first_src_port: u16,
+    dst_port: u16,
+    target: IpAddr,
+    tx: mpsc::UnboundedSender<Reply>,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
+    socket.set_read_timeout(Some(RECEIVE_POLL))?;
+    let stop = Arc::clone(stop);
+    thread::Builder::new()
+        .name(format!("mtr-ng-tcp-v{}", if ipv6 { 6 } else { 4 }))
+        .spawn(move || {
+            let mut buf = [0u8; MAX_MTU];
+            let mut control = [0u64; 16];
+            while !stop.load(Ordering::Relaxed) {
+                match read_packet(&socket, &mut buf, &mut control) {
+                    Ok(Some(packet)) => {
+                        let received_at = Instant::now();
+                        if let Some(reply) = parse_tcp_reply(
+                            packet.bytes,
+                            ipv6,
+                            packet.from,
+                            packet.hop_limit,
+                            TcpPorts {
+                                first_src_port,
+                                dst_port,
+                            },
+                            target,
+                            received_at,
+                        ) {
+                            if tx.send(reply).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("TCP receive failed: {e}");
+                        thread::sleep(RECEIVE_POLL);
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// The target's answer to one of our TCP SYN probes, if `buf` is one: a SYN-ACK
+/// (port open) or RST (closed) addressed to a flow source port, whose
+/// acknowledgment number is the probe's sequence number plus one.
+fn parse_tcp_reply(
+    buf: &[u8],
+    ipv6: bool,
+    from: Option<IpAddr>,
+    hop_limit: Option<u8>,
+    ports: TcpPorts,
+    target: IpAddr,
+    received_at: Instant,
+) -> Option<Reply> {
+    let (tcp, reply_ttl) = if ipv6 {
+        (buf, hop_limit)
+    } else {
+        let ihl = usize::from(buf.first()? & 0x0f) * 4;
+        if ihl < 20 || buf.len() < ihl + 20 {
+            return None;
+        }
+        (&buf[ihl..], Some(buf[8]))
+    };
+    if tcp.len() < 20 || from.is_some_and(|from| from != target) {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dest_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    // Only answers to one of our flows' source ports, from the target port
+    if dest_port.wrapping_sub(ports.first_src_port) >= MAX_FLOWS || src_port != ports.dst_port {
+        return None;
+    }
+    let flags = tcp[13];
+    let syn_ack = flags & TCP_FLAG_SYN != 0 && flags & TCP_FLAG_ACK != 0;
+    let rst = flags & TCP_FLAG_RST != 0 && flags & TCP_FLAG_ACK != 0;
+    if !syn_ack && !rst {
+        return None;
+    }
+    let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let seq = u16::try_from(ack_num.checked_sub(1)?).ok()?;
+    Some(Reply {
+        kind: IcmpResponseType::TcpReply { syn_ack },
+        source: target,
+        seq,
+        received_at,
+        ttl: reply_ttl,
+        ext: Extensions::default(),
+        nat: None,
+    })
+}
+
 /// A packet from the ICMP socket
 struct Packet<'a> {
     bytes: &'a [u8],
@@ -582,21 +795,38 @@ impl Ours {
 /// Raw ICMP and ICMPv6 sockets opened at startup, before privileges were given up
 static RAW_SOCKETS: Mutex<[Option<Socket>; 2]> = Mutex::new([None, None]);
 
-/// Open a raw socket for each family while this process may (as root, with
-/// CAP_NET_RAW or setuid root), so that it can give those privileges up before
-/// doing anything else (see `privileges`). The engine takes them later. Nothing
-/// on macOS and Windows, which probe without raw sockets.
-pub fn open_raw_sockets() {
-    if cfg!(any(target_os = "macos", windows)) {
+/// Raw TCP sockets opened at startup when probing with TCP, before privileges were
+/// given up: one for sending SYNs and reading the target's answers, and (through
+/// `RAW_SOCKETS`) the ICMP socket that reads the routers' errors.
+static TCP_SOCKETS: Mutex<[Option<Socket>; 2]> = Mutex::new([None, None]);
+
+/// Open the raw sockets the chosen protocol needs while this process may (as root,
+/// with CAP_NET_RAW or setuid root), so that it can give those privileges up before
+/// doing anything else (see `privileges`). The engine takes them later. ICMP and
+/// UDP need raw ICMP sockets on Linux (not macOS, which probes without them); TCP
+/// needs raw sockets on both for the routers' errors and the target's answer.
+pub fn open_raw_sockets(protocol: ProbeProtocol) {
+    if cfg!(windows) {
         return;
     }
-    let families = [
-        (Domain::IPV4, Protocol::ICMPV4),
-        (Domain::IPV6, Protocol::ICMPV6),
-    ];
-    let mut sockets = RAW_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
-    for (slot, (domain, protocol)) in sockets.iter_mut().zip(families) {
-        *slot = Socket::new(domain, Type::RAW, Some(protocol)).ok();
+    let tcp = protocol == ProbeProtocol::Tcp;
+    let icmp_raw = tcp || !cfg!(target_os = "macos");
+    if icmp_raw {
+        let families = [
+            (Domain::IPV4, Protocol::ICMPV4),
+            (Domain::IPV6, Protocol::ICMPV6),
+        ];
+        let mut sockets = RAW_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, (domain, proto)) in sockets.iter_mut().zip(families) {
+            *slot = Socket::new(domain, Type::RAW, Some(proto)).ok();
+        }
+    }
+    if tcp {
+        let families = [(Domain::IPV4, Protocol::TCP), (Domain::IPV6, Protocol::TCP)];
+        let mut sockets = TCP_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, (domain, proto)) in sockets.iter_mut().zip(families) {
+            *slot = Socket::new(domain, Type::RAW, Some(proto)).ok();
+        }
     }
 }
 
@@ -606,13 +836,15 @@ pub fn open_raw_sockets() {
 /// On macOS an unprivileged datagram socket works for traceroute (it receives
 /// Time Exceeded too, for IPv4 with the IP header included), so it comes first.
 /// On Linux a raw socket comes first because it keeps the MPLS labels routers
-/// quote, and a ping socket is the fallback without privileges.
-fn open_icmp_socket(ipv6: bool) -> Result<(Socket, SocketKind, Option<u16>)> {
+/// quote, and a ping socket is the fallback without privileges. With `raw_only`
+/// (TCP probes) only a raw socket works, since a ping or datagram ICMP socket
+/// doesn't deliver errors about TCP probes.
+fn open_icmp_socket(ipv6: bool, raw_only: bool) -> Result<(Socket, SocketKind, Option<u16>)> {
     let (domain, protocol, name) = match ipv6 {
         false => (Domain::IPV4, Protocol::ICMPV4, "ICMP"),
         true => (Domain::IPV6, Protocol::ICMPV6, "ICMPv6"),
     };
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && !raw_only {
         if let Ok(socket) = Socket::new(domain, Type::DGRAM, Some(protocol)) {
             return Ok((socket, SocketKind::Datagram, None));
         }
@@ -626,11 +858,18 @@ fn open_icmp_socket(ipv6: bool) -> Result<(Socket, SocketKind, Option<u16>)> {
         Err(e) => e,
     };
     #[cfg(target_os = "linux")]
-    if raw_error.kind() == io::ErrorKind::PermissionDenied {
+    if !raw_only && raw_error.kind() == io::ErrorKind::PermissionDenied {
         match ping_socket::open(ipv6) {
             Ok((socket, ident)) => return Ok((socket, SocketKind::Ping, Some(ident))),
             Err(e) => tracing::debug!("no ping socket either: {e}"),
         }
+    }
+    if raw_only {
+        return Err(anyhow!(
+            "TCP probes need raw sockets to read the routers' answers: cannot open an \
+             {name} socket: {raw_error}. {}",
+            raw_privilege_hint(&raw_error)
+        ));
     }
     Err(anyhow!(
         "cannot open an {name} socket: {raw_error}. {}",
@@ -749,6 +988,74 @@ fn open_udp_sender(target: IpAddr, kind: SocketKind) -> Result<UdpSender> {
     })
 }
 
+/// Open the raw TCP socket TCP probes leave from, and pick their source ports.
+/// Only raw sockets can send a SYN with a chosen sequence number and read the
+/// target's SYN-ACK or RST; a normal socket would complete or reset a connection.
+fn open_tcp_sender(target: IpAddr, dst_port: u16) -> Result<TcpSender> {
+    let ipv6 = target.is_ipv6();
+    let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+    let opened = TCP_SOCKETS.lock().unwrap_or_else(|e| e.into_inner())[usize::from(ipv6)].take();
+    let socket = match opened {
+        Some(socket) => socket,
+        None => Socket::new(domain, Type::RAW, Some(Protocol::TCP)).map_err(|e| {
+            let family = if ipv6 { "TCPv6" } else { "TCP" };
+            anyhow!(
+                "TCP probes need raw sockets: cannot open a raw {family} socket: {e}. {}",
+                raw_privilege_hint(&e)
+            )
+        })?,
+    };
+    let source = source_address(target)?;
+    #[cfg(unix)]
+    if ipv6 {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
+        if let Err(e) = recvmsg::set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT) {
+            tracing::debug!("cannot read IPv6 hop limits on the TCP socket: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = recvmsg::set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_FLOWINFO_SEND) {
+            tracing::debug!("cannot set IPv6 flow labels on the TCP socket: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ipv6;
+    Ok(TcpSender {
+        socket: Arc::new(socket),
+        source,
+        source_port: tcp_source_port_base(dst_port),
+        dest_port: dst_port,
+    })
+}
+
+/// Pick the source port of flow 0 for TCP probes: a random base a flow's worth
+/// below the ephemeral range, whose flows don't include the target port.
+fn tcp_source_port_base(dst_port: u16) -> u16 {
+    loop {
+        let base = rand::random_range(TCP_SOURCE_PORT..=TCP_SOURCE_PORT_END);
+        if !(base..base + MAX_FLOWS).contains(&dst_port) {
+            return base;
+        }
+    }
+}
+
+/// A TCP SYN segment from `src:src_port` to `dst:dst_port` whose sequence number
+/// is `seq`, carrying its checksum over the pseudo-header (the kernel doesn't
+/// fill a raw TCP socket's checksum in).
+fn tcp_syn(src: IpAddr, dst: IpAddr, src_port: u16, dst_port: u16, seq: u16) -> Vec<u8> {
+    let mut tcp = vec![0u8; 20];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&u32::from(seq).to_be_bytes());
+    tcp[12] = 5 << 4; // data offset: 5 32-bit words, no options
+    tcp[13] = TCP_FLAG_SYN;
+    tcp[14..16].copy_from_slice(&64240u16.to_be_bytes());
+    let pseudo = pseudo_header(src, dst, tcp.len(), TCP_PROTOCOL);
+    let checksum = calculate_icmp_checksum(&[pseudo, tcp.clone()].concat());
+    tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+    tcp
+}
+
 /// Ask the kernel for each reply's hop limit, which an ICMPv6 socket doesn't show
 /// in the packet, and on Linux to send the flow label in each destination address
 /// (it ignores it otherwise; elsewhere the label is always sent). Routers balance
@@ -797,6 +1104,21 @@ fn privilege_hint(e: &io::Error) -> &'static str {
     if cfg!(target_os = "linux") {
         "Run with sudo, grant the capability once (sudo setcap cap_net_raw+ep $(which mtr-ng)), \
          or let your group send pings: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\""
+    } else if cfg!(windows) {
+        "Run from an Administrator terminal"
+    } else {
+        "Run with sudo"
+    }
+}
+
+/// Like `privilege_hint`, for sockets that only root or CAP_NET_RAW can open;
+/// an unprivileged ping socket doesn't help.
+fn raw_privilege_hint(e: &io::Error) -> &'static str {
+    if e.kind() != io::ErrorKind::PermissionDenied {
+        return "";
+    }
+    if cfg!(target_os = "linux") {
+        "Run with sudo, or grant the capability once: sudo setcap cap_net_raw+ep $(which mtr-ng)"
     } else if cfg!(windows) {
         "Run from an Administrator terminal"
     } else {
@@ -908,8 +1230,9 @@ fn echo_fields(echo: &[u8; 8]) -> Quoted {
 }
 
 /// The probe in the first 8 quoted bytes of a datagram of IP protocol `protocol`
-/// from `source`: an echo request (`echo_request` is its ICMP type) or a UDP
-/// header, and the rest of the quote.
+/// from `source`: an echo request (`echo_request` is its ICMP type), a UDP
+/// header, or a TCP header, and the rest of the quote. A TCP quote holds only the
+/// ports and sequence number, not the checksum at offset 16.
 fn quoted(
     protocol: u8,
     quoted: &[u8; 8],
@@ -919,13 +1242,22 @@ fn quoted(
     let word = |at: usize| u16::from_be_bytes([quoted[at], quoted[at + 1]]);
     let (probe, checksum) = match protocol {
         1 | 58 if quoted[0] == echo_request => (echo_fields(quoted), word(2)),
-        17 => {
+        UDP_PROTOCOL => {
             let udp = Quoted::Udp {
                 src_port: word(0),
                 dst_port: word(2),
                 checksum: word(6),
             };
             (udp, word(6))
+        }
+        TCP_PROTOCOL => {
+            let seq = u32::from_be_bytes([quoted[4], quoted[5], quoted[6], quoted[7]]);
+            let tcp = Quoted::Tcp {
+                src_port: word(0),
+                dst_port: word(2),
+                seq: u16::try_from(seq).ok()?,
+            };
+            (tcp, 0)
         }
         _ => return None,
     };
@@ -949,8 +1281,13 @@ fn udp_payload(
     payload.extend_from_slice(UDP_PAYLOAD);
     payload.resize(len.max(payload.len()), 0);
     let datagram = udp_datagram(src_port, dst_port, 0, &payload);
-    let sum =
-        !calculate_icmp_checksum(&[pseudo_header(src, dst, datagram.len()), datagram].concat());
+    let sum = !calculate_icmp_checksum(
+        &[
+            pseudo_header(src, dst, datagram.len(), UDP_PROTOCOL),
+            datagram,
+        ]
+        .concat(),
+    );
     // The checksum is the complement of the sum, so the sum must come to !seq.
     let adjust = ones_complement_add(!seq, !sum);
     payload[..2].copy_from_slice(&adjust.to_be_bytes());
@@ -967,13 +1304,14 @@ fn udp_datagram(src_port: u16, dst_port: u16, checksum: u16, payload: &[u8]) -> 
         .collect()
 }
 
-/// The pseudo-header UDP's checksum covers besides the datagram (RFC 768, RFC 8200)
-fn pseudo_header(src: IpAddr, dst: IpAddr, len: usize) -> Vec<u8> {
+/// The pseudo-header a transport checksum covers besides the datagram or segment
+/// (RFC 768, RFC 9293, RFC 8200), for protocol `protocol` (UDP or TCP)
+fn pseudo_header(src: IpAddr, dst: IpAddr, len: usize, protocol: u8) -> Vec<u8> {
     match (src, dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => [
             &src.octets()[..],
             &dst.octets(),
-            &[0, 17],
+            &[0, protocol],
             &(len as u16).to_be_bytes(),
         ]
         .concat(),
@@ -986,7 +1324,7 @@ fn pseudo_header(src: IpAddr, dst: IpAddr, len: usize) -> Vec<u8> {
                 &v6(src)[..],
                 &v6(dst),
                 &(len as u32).to_be_bytes(),
-                &[0, 0, 0, 17],
+                &[0, 0, 0, protocol],
             ]
             .concat()
         }
@@ -1128,10 +1466,124 @@ mod tests {
 
     #[test]
     fn ignores_errors_about_other_protocols() {
-        // A TCP SYN: ports and sequence number where id/seq would be.
-        let mut inner = ipv4_header(20, 6, [192, 168, 1, 2]);
+        // GRE: not one of ours
+        let mut inner = ipv4_header(20, 47, [192, 168, 1, 2]);
         inner.extend_from_slice(&[0x82, 0x9a, 0x00, 0x50, 0, 0, 0x9c, 0x41]);
         assert_eq!(parse_icmpv4(&time_exceeded(&inner)), None);
+    }
+
+    #[test]
+    fn reads_the_tcp_header_an_error_quotes() {
+        let mut inner = ipv4_header(20, TCP_PROTOCOL, [192, 168, 1, 2]);
+        inner.extend_from_slice(&[0x5d, 0xc0, 0x01, 0xbb, 0, 0, 0x9c, 0x41]);
+        let r = parse_icmpv4(&time_exceeded(&inner)).unwrap();
+        assert_eq!(r.kind, IcmpResponseType::TimeExceeded);
+        let tcp = Quoted::Tcp {
+            src_port: 0x5dc0,
+            dst_port: 443,
+            seq: 0x9c41,
+        };
+        assert_eq!(r.probe, tcp);
+    }
+
+    #[test]
+    fn tcp_probes_are_ours_by_ports_and_sequence_number() {
+        let tcp = |src_port, dst_port, seq| Quoted::Tcp {
+            src_port,
+            dst_port,
+            seq,
+        };
+        let mut ours = Ours::new(0x1234, None, None);
+        ours.tcp = Some(TcpPorts {
+            first_src_port: 24000,
+            dst_port: 443,
+        });
+        let mut seq = |probe| ours.seq(probe, None).map(|(seq, _)| seq);
+        assert_eq!(seq(tcp(24000, 443, 40000)), Some(40000));
+        assert_eq!(seq(tcp(24000 + MAX_FLOWS - 1, 443, 40001)), Some(40001));
+        assert_eq!(
+            seq(tcp(24000 + MAX_FLOWS, 443, 40002)),
+            None,
+            "no such flow"
+        );
+        assert_eq!(seq(tcp(24000, 80, 40003)), None, "another port");
+        assert_eq!(seq(echo_of(0x1234, 40004)), None, "not probing with ICMP");
+    }
+
+    #[test]
+    fn a_tcp_syn_checksums_to_its_pseudo_header() {
+        let pairs: [(IpAddr, IpAddr); 2] = [
+            ([192, 168, 1, 2].into(), [1, 1, 1, 1].into()),
+            (
+                "2001:db8::2".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ),
+        ];
+        for (src, dst) in pairs {
+            let seq = 40000;
+            let packet = tcp_syn(src, dst, 24000, 443, seq);
+            assert_eq!(packet.len(), 20);
+            assert_eq!(packet[0..2], 24000u16.to_be_bytes());
+            assert_eq!(packet[2..4], 443u16.to_be_bytes());
+            assert_eq!(packet[4..8], u32::from(seq).to_be_bytes());
+            assert_eq!(packet[13], TCP_FLAG_SYN);
+            // With the checksum in place the whole adds up to 0
+            let pseudo = pseudo_header(src, dst, packet.len(), TCP_PROTOCOL);
+            assert_eq!(calculate_icmp_checksum(&[pseudo, packet].concat()), 0);
+        }
+    }
+
+    #[test]
+    fn a_tcp_syn_ack_answers_the_probe_that_acknowledges_it() {
+        let now = Instant::now();
+        let target: IpAddr = [1, 1, 1, 1].into();
+        let ports = TcpPorts {
+            first_src_port: 24000,
+            dst_port: 443,
+        };
+        let mut segment = vec![0u8; 20];
+        segment[0..2].copy_from_slice(&443u16.to_be_bytes());
+        segment[2..4].copy_from_slice(&24000u16.to_be_bytes());
+        segment[8..12].copy_from_slice(&40001u32.to_be_bytes()); // ack = seq + 1
+        segment[13] = TCP_FLAG_SYN | TCP_FLAG_ACK;
+        let mut ip = ipv4_header(20, TCP_PROTOCOL, [1, 1, 1, 1]);
+        ip.extend_from_slice(&segment);
+        let reply =
+            parse_tcp_reply(&ip, false, Some(target), None, ports, target, now).expect("a SYN-ACK");
+        assert_eq!(reply.kind, IcmpResponseType::TcpReply { syn_ack: true });
+        assert_eq!(
+            (reply.seq, reply.source, reply.ttl),
+            (40000, target, Some(57))
+        );
+
+        // A RST from a closed port: flags change, it answers the same probe
+        segment[13] = TCP_FLAG_RST | TCP_FLAG_ACK;
+        ip.truncate(20);
+        ip.extend_from_slice(&segment);
+        let reply =
+            parse_tcp_reply(&ip, false, Some(target), None, ports, target, now).expect("a RST");
+        assert_eq!(reply.kind, IcmpResponseType::TcpReply { syn_ack: false });
+
+        // Not from the target, wrong port, or a non-answer is ignored
+        assert!(parse_tcp_reply(
+            &ip,
+            false,
+            Some([1, 1, 1, 2].into()),
+            None,
+            ports,
+            target,
+            now
+        )
+        .is_none());
+        let other_port = TcpPorts {
+            dst_port: 80,
+            ..ports
+        };
+        assert!(parse_tcp_reply(&ip, false, Some(target), None, other_port, target, now).is_none());
+        segment[13] = TCP_FLAG_ACK;
+        ip.truncate(20);
+        ip.extend_from_slice(&segment);
+        assert!(parse_tcp_reply(&ip, false, Some(target), None, ports, target, now).is_none());
     }
 
     #[test]
@@ -1229,7 +1681,7 @@ mod tests {
                 let payload = udp_payload(home, dst, 0xec6f, UDP_PORT, seq, 8);
                 // The checksum the datagram has once its source is public
                 let datagram = udp_datagram(public_port, UDP_PORT, 0, &payload);
-                let header = pseudo_header(public, dst, datagram.len());
+                let header = pseudo_header(public, dst, datagram.len(), UDP_PROTOCOL);
                 let translated = calculate_icmp_checksum(&[header, datagram].concat());
                 let probe = Quoted::Udp {
                     src_port: public_port,
@@ -1267,7 +1719,7 @@ mod tests {
                     assert_eq!(payload.len(), len.max(8), "same length every time");
                     // As sent: the checksum field holds seq, and the whole adds up.
                     let datagram = udp_datagram(0xec6f, UDP_PORT + flow, seq, &payload);
-                    let pseudo = pseudo_header(src, dst, datagram.len());
+                    let pseudo = pseudo_header(src, dst, datagram.len(), UDP_PROTOCOL);
                     assert_eq!(
                         calculate_icmp_checksum(&[pseudo, datagram].concat()),
                         0,

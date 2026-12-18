@@ -45,12 +45,19 @@ pub struct Start {
     pub target: String,
     pub target_addr: IpAddr,
     pub protocol: String,
+    /// TCP destination port (`-P tcp`); logs from before it was recorded default to 443
+    #[serde(default = "default_port")]
+    pub port: u16,
     /// `8` or `auto`
     pub flows: String,
     pub interval_ms: u64,
     pub max_hops: u8,
     #[serde(default)]
     pub simulated: bool,
+}
+
+fn default_port() -> u16 {
+    443
 }
 
 /// What kind of reply came back
@@ -61,6 +68,8 @@ pub enum Answer {
     TimeExceeded,
     PortUnreachable,
     Unreachable,
+    TcpSynAck,
+    TcpRst,
 }
 
 impl From<Answer> for IcmpResponseType {
@@ -70,6 +79,8 @@ impl From<Answer> for IcmpResponseType {
             Answer::TimeExceeded => Self::TimeExceeded,
             Answer::PortUnreachable => Self::PortUnreachable,
             Answer::Unreachable => Self::DestinationUnreachable,
+            Answer::TcpSynAck => Self::TcpReply { syn_ack: true },
+            Answer::TcpRst => Self::TcpReply { syn_ack: false },
         }
     }
 }
@@ -261,6 +272,8 @@ impl Recorder {
             IcmpResponseType::TimeExceeded => Answer::TimeExceeded,
             IcmpResponseType::PortUnreachable => Answer::PortUnreachable,
             IcmpResponseType::DestinationUnreachable => Answer::Unreachable,
+            IcmpResponseType::TcpReply { syn_ack: true } => Answer::TcpSynAck,
+            IcmpResponseType::TcpReply { syn_ack: false } => Answer::TcpRst,
             IcmpResponseType::TooBig { .. } => return,
         };
         let hidden = hop <= usize::from(self.privacy_hops);
@@ -326,6 +339,7 @@ pub fn start(args: &Args, target_addr: IpAddr) -> Start {
         target: args.target.clone(),
         target_addr,
         protocol: args.protocol.name(),
+        port: args.port,
         flows: match args.flows {
             Flows::Fixed(n) => n.to_string(),
             Flows::Auto => "auto".to_string(),
@@ -376,6 +390,7 @@ impl Replay {
             Err(_) => Flows::Fixed(1), // auto: as many as the log turns out to use
         };
         args.protocol = ProbeProtocol::from_str(&start.protocol, true).unwrap_or(args.protocol);
+        args.port = start.port;
         args.simulate = start.simulated;
         let mut session = MtrSession::new(args).await?;
         session.target = start.target.clone();
@@ -500,6 +515,44 @@ mod tests {
             assert_eq!(ext.mpls.len(), 1);
             assert_eq!(serde_json::to_string(&line).unwrap(), text);
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_answers_are_recorded_and_replayed() {
+        assert_eq!(
+            serde_json::to_string(&Answer::TcpSynAck).unwrap(),
+            r#""tcp_syn_ack""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Answer::TcpRst).unwrap(),
+            r#""tcp_rst""#
+        );
+        assert_eq!(
+            IcmpResponseType::from(Answer::TcpSynAck),
+            IcmpResponseType::TcpReply { syn_ack: true }
+        );
+
+        let path = log_path("tcp");
+        let cli = ["mtr-ng", "-n", "-P", "tcp", "-p", "80", "--record"];
+        let cli = cli.into_iter().chain([path.to_str().unwrap(), "192.0.2.1"]);
+        let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
+        let target: IpAddr = "192.0.2.1".parse().unwrap();
+        let probe = live.sent(0, 0);
+        let mut answer = reply(0, probe, target);
+        answer.icmp_type = IcmpResponseType::TcpReply { syn_ack: false };
+        live.apply_response(&answer);
+        live.recorder.as_ref().unwrap().flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""kind":"tcp_rst""#), "{text}");
+
+        let replayed = replay(&path).await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            replayed.tcp_port_state(),
+            Some(crate::session::TcpState::Closed)
+        );
+        assert_eq!(replayed.args.port, 80, "the port is recorded for replay");
+        assert!(replayed.hops[0].is_target);
     }
 
     #[tokio::test]

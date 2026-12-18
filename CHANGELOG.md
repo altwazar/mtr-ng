@@ -5,6 +5,7 @@ Releases up to 0.3.0 are at [edejong-dbc/mtr-ng](https://github.com/edejong-dbc/
 ## Unreleased
 
 - mtr-ng is on crates.io again: `cargo install --locked mtr-ng` installs 0.6.2, where the crate had been stuck at 0.3.0, and every release publishes the crate.
+- TCP probes: `-P tcp` sends SYN segments to `-p`/`--port` (443 by default) and shows the same per-hop loss, RTTs, jitter and sparklines as ICMP. The target's SYN-ACK means the port is open and its RST that it is closed, noted under the target hop (or filtered when nothing answers), in the report and in `--json`. Needs raw sockets (root or `CAP_NET_RAW`), works over IPv4 and IPv6, with `--flows`, `--record`/`--replay` and `--simulate`; not on Windows.
 
 ## 0.6.2 - 2026-10-30
 

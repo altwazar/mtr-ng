@@ -8,7 +8,7 @@ mtr\-ng \- A modern implementation of mtr (My Traceroute) with unicode and termi
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH SYNOPSIS
-\fBmtr\-ng\fR [\fB\-c\fR|\fB\-\-count\fR] [\fB\-i\fR|\fB\-\-interval\fR] [\fB\-M\fR|\fB\-\-max\-hops\fR] [\fB\-s\fR|\fB\-\-psize\fR] [\fB\-4 \fR] [\fB\-6 \fR] [\fB\-r\fR|\fB\-\-report\fR] [\fB\-j\fR|\fB\-\-json\fR] [\fB\-C\fR|\fB\-\-csv\fR] [\fB\-\-dot\fR] [\fB\-\-mermaid\fR] [\fB\-\-geojson\fR] [\fB\-n\fR|\fB\-\-numeric\fR] [\fB\-z\fR|\fB\-\-aslookup\fR] [\fB\-g\fR|\fB\-\-geo\fR] [\fB\-\-ipmap\fR] [\fB\-\-geoip\-mmdb\fR] [\fB\-\-privacy\-hops\fR] [\fB\-\-origin\fR] [\fB\-e\fR|\fB\-\-mpls\fR] [\fB\-\-flows\fR] [\fB\-\-pmtu\fR] [\fB\-\-sparkline\-scale\fR] [\fB\-\-ema\-alpha\fR] [\fB\-\-fields\fR] [\fB\-\-show\-all\fR] [\fB\-\-simulate\fR] [\fB\-P\fR|\fB\-\-protocol\fR] [\fB\-\-metrics\fR] [\fB\-\-record\fR] [\fB\-\-replay\fR] [\fB\-\-replay\-speed\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-log\-file\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fITARGET\fR] 
+\fBmtr\-ng\fR [\fB\-c\fR|\fB\-\-count\fR] [\fB\-i\fR|\fB\-\-interval\fR] [\fB\-M\fR|\fB\-\-max\-hops\fR] [\fB\-s\fR|\fB\-\-psize\fR] [\fB\-4 \fR] [\fB\-6 \fR] [\fB\-r\fR|\fB\-\-report\fR] [\fB\-j\fR|\fB\-\-json\fR] [\fB\-C\fR|\fB\-\-csv\fR] [\fB\-\-dot\fR] [\fB\-\-mermaid\fR] [\fB\-\-geojson\fR] [\fB\-n\fR|\fB\-\-numeric\fR] [\fB\-z\fR|\fB\-\-aslookup\fR] [\fB\-g\fR|\fB\-\-geo\fR] [\fB\-\-ipmap\fR] [\fB\-\-geoip\-mmdb\fR] [\fB\-\-privacy\-hops\fR] [\fB\-\-origin\fR] [\fB\-e\fR|\fB\-\-mpls\fR] [\fB\-\-flows\fR] [\fB\-\-pmtu\fR] [\fB\-\-sparkline\-scale\fR] [\fB\-\-ema\-alpha\fR] [\fB\-\-fields\fR] [\fB\-\-show\-all\fR] [\fB\-\-simulate\fR] [\fB\-P\fR|\fB\-\-protocol\fR] [\fB\-p\fR|\fB\-\-port\fR] [\fB\-\-metrics\fR] [\fB\-\-record\fR] [\fB\-\-replay\fR] [\fB\-\-replay\-speed\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-log\-file\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fITARGET\fR] 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -157,7 +157,7 @@ Display all available columns
 Show fake data instead of probing (for demos and testing); marked SIMULATED
 .TP
 \fB\-P\fR, \fB\-\-protocol\fR \fI<PROTOCOL>\fR [default: icmp]
-Probe protocol (tcp is not implemented yet)
+Probe protocol: ICMP (default), UDP, or TCP SYN
 .br
 
 .br
@@ -168,8 +168,11 @@ icmp: ICMP Echo (ping) \- default and most common
 .IP \(bu 2
 udp: UDP datagrams to port 33434 and up, one port per flow
 .IP \(bu 2
-tcp: TCP SYN probes (not implemented yet)
+tcp: TCP SYN probes to \-\-port (default 443)
 .RE
+.TP
+\fB\-p\fR, \fB\-\-port\fR \fI<PORT>\fR [default: 443]
+TCP destination port with \-P tcp
 .TP
 \fB\-\-metrics\fR \fI<[ADDR:]PORT>\fR
 Serve the statistics for Prometheus at http://ADDR/metrics while tracing. A bare port listens on 127.0.0.1. With \-\-report and no \-\-count, mtr\-ng runs until stopped, then prints the report

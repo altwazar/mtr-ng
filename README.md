@@ -254,11 +254,11 @@ Apart from the probes themselves, mtr-ng sends only names and addresses. The tar
 Counters let Prometheus work out any window: the loss at hop 5 over the last five minutes is `rate(mtr_ng_hop_lost_total{hop="5"}[5m]) / (rate(mtr_ng_hop_lost_total{hop="5"}[5m]) + rate(mtr_ng_hop_received_total{hop="5"}[5m]))`, and its mean RTT `rate(mtr_ng_hop_rtt_seconds_sum[5m]) / rate(mtr_ng_hop_rtt_seconds_count[5m])`. A route change shows as a new address in `mtr_ng_hop_responder_replies_total`.
 
 ### Record and replay
-`--record PATH` writes what the trace sees as it happens, one JSON object per line: what was traced, from where and how, then each probe sent, each reply (from whom, its RTT, TTL and MPLS labels) or timeout, and each name and AS that arrived, stamped with the seconds since the start.
+`--record PATH` writes what the trace sees as it happens, one JSON object per line: what was traced, from where and how, then each probe sent, each reply (from whom, its RTT, TTL and MPLS labels) or timeout, and each name and AS that arrived, stamped with the seconds since the start. `hop` is the TTL, `probe` the probe's number at that hop, and `round` the trace round that sent it; one round's events form one path even when a route change reopens it. Logs from before `round` was recorded still replay, with `round` read as 0.
 ```json
 {"t":0.0,"event":"start","version":"0.6.2","start":"2026-10-29T21:40:49Z","source":"laptop","target":"1.1.1.1","target_addr":"1.1.1.1","protocol":"icmp","port":443,"flows":"1","interval_ms":1000,"max_hops":30,"simulated":false}
-{"t":1.005632,"event":"sent","hop":1,"flow":0,"probe":1}
-{"t":1.011853,"event":"reply","hop":1,"probe":1,"from":"192.168.1.1","kind":"time_exceeded","rtt_ms":6.221,"reply_ttl":64}
+{"t":1.005632,"event":"sent","hop":1,"flow":0,"probe":1,"round":1}
+{"t":1.011853,"event":"reply","hop":1,"probe":1,"round":1,"from":"192.168.1.1","kind":"time_exceeded","rtt_ms":6.221,"reply_ttl":64}
 {"t":1.0302,"event":"name","addr":"198.51.100.1","name":"core-1.isp.example"}
 ```
 `--replay PATH` plays a log back without sending a probe or a lookup: in the TUI at the pace it was recorded, or `--replay-speed` times faster, and with `-r` (or `--json`, `--csv`, `--dot`, `--mermaid`, `--geojson`) as a report printed at once. The replay rebuilds the same statistics, since it gives the session the same events; only the path MTU search and the branch search of `--flows auto` are not recorded, so their notes are missing. PATH must not exist when recording, so a log is never overwritten. Hops hidden by `--privacy-hops` are recorded hidden. An hour at one round a second takes about 10 MB.

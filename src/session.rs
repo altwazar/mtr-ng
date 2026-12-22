@@ -552,6 +552,7 @@ impl MtrSession {
         let &ProbeResponse {
             hop: index,
             ordinal,
+            round: _,
             source_addr: addr,
             icmp_type,
             rtt,
@@ -766,21 +767,22 @@ impl MtrSession {
         self.refresh(addr);
     }
 
-    /// Count a probe sent to hop `index` (from 0) in `flow`. Returns its number
-    /// at the hop, which its reply or timeout names.
-    pub fn sent(&mut self, index: usize, flow: u16) -> u64 {
+    /// Count a probe sent to hop `index` (from 0) in `flow` during `round`.
+    /// Returns its number at the hop, which its reply or timeout names.
+    pub fn sent(&mut self, index: usize, flow: u16, round: u64) -> u64 {
         let probe = self.hops[index].increment_sent(flow);
         if let Some(recorder) = &self.recorder {
-            recorder.sent(index, flow, probe);
+            recorder.sent(index, flow, probe, round);
         }
         probe
     }
 
     /// Count probe `probe` to hop `index` as lost: it timed out, could not be
-    /// sent, or its sequence number came round again.
-    pub fn lost(&mut self, index: usize, probe: u64) {
+    /// sent, or its sequence number came round again. `round` is the round
+    /// that sent it.
+    pub fn lost(&mut self, index: usize, probe: u64, round: u64) {
         if let Some(recorder) = &self.recorder {
-            recorder.timeout(index, probe);
+            recorder.timeout(index, probe, round);
         }
         self.hops[index].record_timeout(Some(probe));
     }
@@ -818,17 +820,20 @@ impl MtrSession {
         let hops = self.hops.len();
         let index = |hop: u8| usize::from(hop).checked_sub(1).filter(|&i| i < hops);
         match event {
-            Event::Sent { hop, flow, .. } => {
+            Event::Sent {
+                hop, flow, round, ..
+            } => {
                 if let Some(index) = index(hop) {
                     if let FlowPlan::Fixed(n) = &mut self.flow_plan {
                         *n = record::flows_with(*n, flow);
                     }
-                    self.sent(index, flow);
+                    self.sent(index, flow, round);
                 }
             }
             Event::Reply {
                 hop,
                 probe,
+                round,
                 from,
                 kind,
                 rtt_ms,
@@ -842,6 +847,7 @@ impl MtrSession {
                 self.apply_response(&ProbeResponse {
                     hop: index,
                     ordinal: Some(probe),
+                    round,
                     source_addr: from,
                     icmp_type: kind.into(),
                     rtt,
@@ -850,9 +856,9 @@ impl MtrSession {
                     nat,
                 });
             }
-            Event::Timeout { hop, probe } => {
+            Event::Timeout { hop, probe, round } => {
                 if let Some(index) = index(hop) {
-                    self.lost(index, probe);
+                    self.lost(index, probe, round);
                 }
             }
             Event::Name { addr, name } => self.set_hostname(addr, name),
@@ -942,6 +948,7 @@ mod tests {
         ProbeResponse {
             hop,
             ordinal: None,
+            round: 0,
             source_addr: IpAddr::V4(std::net::Ipv4Addr::from(from)),
             icmp_type: kind,
             rtt: Duration::from_millis(10),
@@ -1163,8 +1170,8 @@ mod tests {
 
         // No answer from the target, and probes timed out, reads as filtered
         let mut filtered = session_for(&["-n", "-P", "tcp", "1.1.1.1"]).await;
-        filtered.sent(0, 0);
-        filtered.lost(0, 0);
+        filtered.sent(0, 0, 0);
+        filtered.lost(0, 0, 0);
         assert_eq!(filtered.tcp_port_state(), Some(TcpState::Filtered));
 
         let icmp = session_for(&["-n", "1.1.1.1"]).await;

@@ -78,7 +78,12 @@ struct InFlight {
 #[derive(Debug, Clone, Copy)]
 enum Purpose {
     /// A round's probe to hop `hop` (from 0), its `ordinal`th there
-    Hop { hop: usize, flow: u16, ordinal: u64 },
+    Hop {
+        hop: usize,
+        flow: u16,
+        ordinal: u64,
+        round: u64,
+    },
     /// A path MTU probe of `size` bytes
     PathMtu { ttl: u8, size: u16 },
     /// The max-TTL canary checking the target is still reachable, numbered by
@@ -94,7 +99,12 @@ const END_LOST_LIMIT: usize = 2;
 /// waiting under the same number never got an answer.
 fn track(s: &mut MtrSession, in_flight: &mut HashMap<u16, InFlight>, seq: u16, probe: InFlight) {
     match in_flight.insert(seq, probe).map(|old| old.purpose) {
-        Some(Purpose::Hop { hop, ordinal, .. }) => s.lost(hop, ordinal),
+        Some(Purpose::Hop {
+            hop,
+            ordinal,
+            round,
+            ..
+        }) => s.lost(hop, ordinal, round),
         Some(Purpose::PathMtu { .. }) | Some(Purpose::Canary { .. }) | None => {}
     }
 }
@@ -144,7 +154,7 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                 let Some(probe) = in_flight.remove(&reply.seq) else {
                     continue; // late (already timed out) or not from this run
                 };
-                let (hop, flow, ordinal) = match probe.purpose {
+                let (hop, flow, ordinal, round) = match probe.purpose {
                     Purpose::PathMtu { ttl, size } => {
                         mtu_answered(&session, ttl, size, &reply);
                         continue;
@@ -175,13 +185,19 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                         in_flight.insert(reply.seq, probe);
                         continue;
                     }
-                    Purpose::Hop { hop, flow, ordinal } => (hop, flow, ordinal),
+                    Purpose::Hop {
+                        hop,
+                        flow,
+                        ordinal,
+                        round,
+                    } => (hop, flow, ordinal, round),
                 };
                 let rtt = reply.received_at.saturating_duration_since(probe.sent_at);
                 debug!("Reply seq={} ttl={} from {} rtt={rtt:?} reply_ttl={:?} mpls={:?}", reply.seq, hop + 1, reply.source, reply.ttl, reply.ext.mpls);
                 let response = ProbeResponse {
                     hop,
                     ordinal: Some(ordinal),
+                    round,
                     source_addr: reply.source,
                     icmp_type: reply.kind,
                     rtt,
@@ -223,7 +239,14 @@ pub async fn run(session: Shared, mut prober: Box<dyn Prober>) -> Result<()> {
                     let last_ttl = s.last_ttl();
                     s.flow_plan.next(round, last_ttl)
                 };
-                send_round(&session, prober.as_mut(), target, flow, &mut in_flight);
+                send_round(
+                    &session,
+                    prober.as_mut(),
+                    target,
+                    flow,
+                    round as u64,
+                    &mut in_flight,
+                );
                 send_mtu_probe(&session, prober.as_mut(), target, flow, round, &mut in_flight);
                 send_canary(
                     &session,
@@ -272,20 +295,26 @@ fn send_round(
     prober: &mut dyn Prober,
     target: IpAddr,
     flow: u16,
+    round: u64,
     in_flight: &mut HashMap<u16, InFlight>,
 ) {
     let mut s = session.lock().unwrap();
     let size = s.args.psize;
     for hop in 0..s.num_hosts {
-        let ordinal = s.sent(hop, flow);
+        let ordinal = s.sent(hop, flow, round);
         match prober.send(target, (hop + 1) as u8, flow, size) {
             Ok((seq, sent_at)) => {
-                let purpose = Purpose::Hop { hop, flow, ordinal };
+                let purpose = Purpose::Hop {
+                    hop,
+                    flow,
+                    ordinal,
+                    round,
+                };
                 track(&mut s, in_flight, seq, InFlight { sent_at, purpose });
             }
             Err(e) => {
                 debug!("Sending to TTL {} failed: {e}", hop + 1);
-                s.lost(hop, ordinal);
+                s.lost(hop, ordinal, round);
             }
         }
     }
@@ -393,8 +422,13 @@ fn expire(session: &Shared, in_flight: &mut HashMap<u16, InFlight>, timeout: Dur
     let mut out = Expired::default();
     for purpose in expired {
         match purpose {
-            Purpose::Hop { hop, ordinal, .. } => {
-                s.lost(hop, ordinal);
+            Purpose::Hop {
+                hop,
+                ordinal,
+                round,
+                ..
+            } => {
+                s.lost(hop, ordinal, round);
                 if hop + 1 == s.num_hosts {
                     out.end_hop_lost += 1;
                 }
@@ -682,6 +716,35 @@ mod tests {
         assert_eq!(s.num_hosts, 5);
         assert!(s.hops[4].is_target);
         assert_eq!(s.tcp_port_state(), Some(crate::session::TcpState::Open));
+    }
+
+    #[tokio::test]
+    async fn record_round_survives_a_path_reopen() {
+        let path = log_path("round");
+        let before = vec![router(1)];
+        let after = vec![router(1), None, router(3), router(4)];
+        let prober = FakeProber::new(before).switching_to(1, after);
+        let cli = ["-c", "40", "--record", path.to_str().unwrap()];
+        let _ = trace_timed(prober, &cli, 20).await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let sent: Vec<(u64, u64)> = text
+            .lines()
+            .skip(1)
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["event"] == "sent" && line["hop"] == 3)
+            .map(|line| {
+                (
+                    line["probe"].as_u64().unwrap(),
+                    line["round"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            sent.iter().any(|&(probe, round)| probe == 1 && round > 1),
+            "the reopened probe keeps its actual round: {sent:?}"
+        );
     }
 
     #[tokio::test]

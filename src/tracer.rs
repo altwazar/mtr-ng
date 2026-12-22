@@ -335,7 +335,7 @@ fn send_canary(
     let ttl = s.args.max_hops;
     let size = s.args.psize;
     s.canary_sent(flow, probe);
-    match prober.send(target, ttl, flow, size) {
+    match prober.send_canary(target, ttl, flow, size) {
         Ok((seq, sent_at)) => {
             let purpose = Purpose::Canary { probe };
             track(&mut s, in_flight, seq, InFlight { sent_at, purpose });

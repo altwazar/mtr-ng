@@ -72,10 +72,16 @@ const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_ACK: u8 = 0x10;
 
 /// First source port of our TCP probes, below the ephemeral range (32768 and up)
-/// so the kernel's own sockets rarely hold one; flow `f` uses `base + f`, and
-/// `open_tcp_sender` picks a base in this range.
+/// so the kernel's own sockets rarely hold one; flow `f` uses `base + f` and the
+/// max-TTL canary uses `base + MAX_FLOWS`, so a round's target hop probe and its
+/// canary never share a TCP 4-tuple. `open_tcp_sender` picks a base in this range.
 const TCP_SOURCE_PORT: u16 = 24000;
 const TCP_SOURCE_PORT_END: u16 = 32768 - MAX_FLOWS - 1;
+
+/// Source port offset of the TCP canary, just past the flows' ports. Keeping it
+/// separate stops a target from treating the canary's SYN as a duplicate of the
+/// target hop's probe in the same round and dropping it.
+const TCP_CANARY_PORT_OFFSET: u16 = MAX_FLOWS;
 
 /// Types of responses we care about
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +156,19 @@ pub trait Prober: Send {
     /// Returns its sequence number and the time it was sent.
     fn send(&mut self, dst: IpAddr, ttl: u8, flow: u16, size: u16) -> io::Result<(u16, Instant)>;
 
+    /// Send the max-TTL canary that checks the target is reachable. Defaults to
+    /// `send`; protocols whose probes carry state (TCP) override it to put the
+    /// canary on its own port, apart from the target's hop probe in the same round.
+    fn send_canary(
+        &mut self,
+        dst: IpAddr,
+        ttl: u8,
+        flow: u16,
+        size: u16,
+    ) -> io::Result<(u16, Instant)> {
+        self.send(dst, ttl, flow, size)
+    }
+
     /// The stream of replies. Can be taken once.
     fn take_replies(&mut self) -> Option<mpsc::UnboundedReceiver<Reply>>;
 }
@@ -199,10 +218,25 @@ struct Quote {
 /// Source and destination ports of our TCP SYN probes
 #[derive(Debug, Clone, Copy)]
 struct TcpPorts {
-    /// Source port of flow 0; flow `f` uses `first_src_port + f`
+    /// Source port of flow 0; flow `f` uses `first_src_port + f` and the canary
+    /// uses `first_src_port + MAX_FLOWS`
     first_src_port: u16,
     /// Destination port of every probe
     dst_port: u16,
+}
+
+/// Source port of a TCP probe in `flow`; the canary has its own port next to the
+/// flows' range.
+fn tcp_source_port(first_src_port: u16, flow: u16, canary: bool) -> u16 {
+    let offset = flow + if canary { TCP_CANARY_PORT_OFFSET } else { 0 };
+    first_src_port + offset
+}
+
+/// Whether `port` is a source port of one of our TCP probes: a flow's or the
+/// canary's.
+fn is_our_tcp_source_port(ports: TcpPorts, port: u16) -> bool {
+    let offset = port.wrapping_sub(ports.first_src_port);
+    offset < MAX_FLOWS || offset == TCP_CANARY_PORT_OFFSET
 }
 
 /// Which quoted probes are ours, and their sequence numbers
@@ -278,11 +312,7 @@ impl Ours {
                 seq,
             } => {
                 let tcp = self.tcp?;
-                if dst_port != tcp.dst_port {
-                    return None;
-                }
-                let flow = src_port.wrapping_sub(tcp.first_src_port);
-                if flow >= MAX_FLOWS {
+                if dst_port != tcp.dst_port || !is_our_tcp_source_port(tcp, src_port) {
                     return None;
                 }
                 // An error quotes only the TCP header's first 8 bytes, not its
@@ -375,7 +405,8 @@ struct UdpSender {
 struct TcpSender {
     socket: Arc<Socket>,
     source: IpAddr,
-    /// Source port of flow 0; flow `f` uses `source_port + f`
+    /// Source port of flow 0; flow `f` uses `source_port + f` and the canary
+    /// uses `source_port + MAX_FLOWS`
     source_port: u16,
     dest_port: u16,
 }
@@ -477,17 +508,22 @@ impl ProbeEngine {
         }
         seq
     }
-}
 
-impl Prober for ProbeEngine {
-    fn send(&mut self, dst: IpAddr, ttl: u8, flow: u16, size: u16) -> io::Result<(u16, Instant)> {
+    fn send_probe(
+        &mut self,
+        dst: IpAddr,
+        ttl: u8,
+        flow: u16,
+        size: u16,
+        canary: bool,
+    ) -> io::Result<(u16, Instant)> {
         debug_assert!(flow < MAX_FLOWS);
         debug_assert_eq!(dst.is_ipv6(), self.ipv6, "one engine probes one family");
         let seq = self.alloc_seq();
         // TCP probes carry their identity in the sequence number; size is ignored,
         // since a SYN with a payload is unusual and can be dropped.
         if let Some(tcp) = &self.tcp {
-            let src_port = tcp.source_port + flow;
+            let src_port = tcp_source_port(tcp.source_port, flow, canary);
             let packet = tcp_syn(tcp.source, dst, src_port, tcp.dest_port, seq);
             if self.ipv6 {
                 tcp.socket.set_unicast_hops_v6(ttl.into())?;
@@ -501,7 +537,7 @@ impl Prober for ProbeEngine {
             let sent_at = Instant::now();
             tcp.socket.send_to(&packet, &to.into())?;
             tracing::debug!(
-                "Sent TCP SYN probe to {dst}:{}: ttl={ttl}, flow={flow}, seq={seq}",
+                "Sent TCP SYN probe to {dst}:{}: ttl={ttl}, flow={flow}, src_port={src_port}, seq={seq}",
                 tcp.dest_port
             );
             return Ok((seq, sent_at));
@@ -551,6 +587,22 @@ impl Prober for ProbeEngine {
         self.socket.send_to(&packet, &to.into())?;
         tracing::debug!("Sent ICMP probe to {dst}: ttl={ttl}, flow={flow}, seq={seq}");
         Ok((seq, sent_at))
+    }
+}
+
+impl Prober for ProbeEngine {
+    fn send(&mut self, dst: IpAddr, ttl: u8, flow: u16, size: u16) -> io::Result<(u16, Instant)> {
+        self.send_probe(dst, ttl, flow, size, false)
+    }
+
+    fn send_canary(
+        &mut self,
+        dst: IpAddr,
+        ttl: u8,
+        flow: u16,
+        size: u16,
+    ) -> io::Result<(u16, Instant)> {
+        self.send_probe(dst, ttl, flow, size, true)
     }
 
     fn take_replies(&mut self) -> Option<mpsc::UnboundedReceiver<Reply>> {
@@ -691,8 +743,9 @@ fn parse_tcp_reply(
     }
     let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let dest_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    // Only answers to one of our flows' source ports, from the target port
-    if dest_port.wrapping_sub(ports.first_src_port) >= MAX_FLOWS || src_port != ports.dst_port {
+    // Only answers to one of our flows' or the canary's source ports, from the
+    // target port
+    if !is_our_tcp_source_port(ports, dest_port) || src_port != ports.dst_port {
         return None;
     }
     let flags = tcp[13];
@@ -1029,11 +1082,12 @@ fn open_tcp_sender(target: IpAddr, dst_port: u16) -> Result<TcpSender> {
 }
 
 /// Pick the source port of flow 0 for TCP probes: a random base a flow's worth
-/// below the ephemeral range, whose flows don't include the target port.
+/// (plus the canary port) below the ephemeral range, whose ports don't include
+/// the target port.
 fn tcp_source_port_base(dst_port: u16) -> u16 {
     loop {
         let base = rand::random_range(TCP_SOURCE_PORT..=TCP_SOURCE_PORT_END);
-        if !(base..base + MAX_FLOWS).contains(&dst_port) {
+        if !(base..=base + TCP_CANARY_PORT_OFFSET).contains(&dst_port) {
             return base;
         }
     }
@@ -1502,12 +1556,48 @@ mod tests {
         assert_eq!(seq(tcp(24000, 443, 40000)), Some(40000));
         assert_eq!(seq(tcp(24000 + MAX_FLOWS - 1, 443, 40001)), Some(40001));
         assert_eq!(
-            seq(tcp(24000 + MAX_FLOWS, 443, 40002)),
-            None,
-            "no such flow"
+            seq(tcp(24000 + TCP_CANARY_PORT_OFFSET, 443, 40002)),
+            Some(40002),
+            "the canary's own source port"
         );
-        assert_eq!(seq(tcp(24000, 80, 40003)), None, "another port");
-        assert_eq!(seq(echo_of(0x1234, 40004)), None, "not probing with ICMP");
+        assert_eq!(
+            seq(tcp(24000 + TCP_CANARY_PORT_OFFSET + 1, 443, 40003)),
+            None,
+            "past the canary port"
+        );
+        assert_eq!(seq(tcp(24000, 80, 40004)), None, "another port");
+        assert_eq!(seq(echo_of(0x1234, 40005)), None, "not probing with ICMP");
+    }
+
+    #[test]
+    fn the_tcp_canary_uses_its_own_source_port() {
+        let base = 24000;
+        for flow in [0, 1, MAX_FLOWS - 1] {
+            let hop_port = tcp_source_port(base, flow, false);
+            let canary_port = tcp_source_port(base, flow, true);
+            assert_eq!(hop_port, base + flow);
+            assert_eq!(canary_port, base + flow + MAX_FLOWS);
+            assert_ne!(
+                hop_port, canary_port,
+                "the hop probe and canary in flow {flow} don't share a 4-tuple"
+            );
+            assert!(
+                canary_port < 32768,
+                "the canary port stays below the ephemeral range"
+            );
+        }
+        let ports = TcpPorts {
+            first_src_port: base,
+            dst_port: 443,
+        };
+        assert!(is_our_tcp_source_port(
+            ports,
+            tcp_source_port(base, 0, true)
+        ));
+        assert!(!is_our_tcp_source_port(
+            ports,
+            tcp_source_port(base, 0, true) + 1
+        ));
     }
 
     #[test]
@@ -1563,6 +1653,23 @@ mod tests {
         let reply =
             parse_tcp_reply(&ip, false, Some(target), None, ports, target, now).expect("a RST");
         assert_eq!(reply.kind, IcmpResponseType::TcpReply { syn_ack: false });
+
+        // The canary's answer comes back to its own source port
+        segment[2..4]
+            .copy_from_slice(&(ports.first_src_port + TCP_CANARY_PORT_OFFSET).to_be_bytes());
+        segment[13] = TCP_FLAG_SYN | TCP_FLAG_ACK;
+        ip.truncate(20);
+        ip.extend_from_slice(&segment);
+        assert!(
+            parse_tcp_reply(&ip, false, Some(target), None, ports, target, now).is_some(),
+            "a SYN-ACK to the canary's source port"
+        );
+
+        // Restore the flow port for the negative checks below
+        segment[2..4].copy_from_slice(&ports.first_src_port.to_be_bytes());
+        segment[13] = TCP_FLAG_RST | TCP_FLAG_ACK;
+        ip.truncate(20);
+        ip.extend_from_slice(&segment);
 
         // Not from the target, wrong port, or a non-answer is ignored
         assert!(parse_tcp_reply(

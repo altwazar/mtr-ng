@@ -104,7 +104,8 @@ fn answer(kind: IcmpResponseType) -> Option<Answer> {
 
 /// One line of the log after the first. Hops count from 1, like TTLs; `probe`
 /// is the probe's number at its hop, from 0, as `HopStats::increment_sent`
-/// hands them out.
+/// hands them out. `round` is the trace round that sent the probe, which stays
+/// the same across a path reopen; events from one round form one path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -113,10 +114,14 @@ pub enum Event {
         hop: u8,
         flow: u16,
         probe: u64,
+        #[serde(default)]
+        round: u64,
     },
     Reply {
         hop: u8,
         probe: u64,
+        #[serde(default)]
+        round: u64,
         from: IpAddr,
         kind: Answer,
         rtt_ms: f64,
@@ -130,6 +135,8 @@ pub enum Event {
     Timeout {
         hop: u8,
         probe: u64,
+        #[serde(default)]
+        round: u64,
     },
     /// The max-TTL canary sent every round; `probe` numbers the round
     CanarySent {
@@ -274,14 +281,19 @@ impl Recorder {
         privacy::is_stand_in(state.stand_ins.replace(addr))
     }
 
-    pub fn sent(&self, hop: usize, flow: u16, probe: u64) {
+    pub fn sent(&self, hop: usize, flow: u16, probe: u64, round: u64) {
         let hop = (hop + 1) as u8;
-        self.write(Event::Sent { hop, flow, probe });
+        self.write(Event::Sent {
+            hop,
+            flow,
+            probe,
+            round,
+        });
     }
 
-    pub fn timeout(&self, hop: usize, probe: u64) {
+    pub fn timeout(&self, hop: usize, probe: u64, round: u64) {
         let hop = (hop + 1) as u8;
-        self.write(Event::Timeout { hop, probe });
+        self.write(Event::Timeout { hop, probe, round });
     }
 
     pub fn response(&self, response: &ProbeResponse) {
@@ -289,6 +301,7 @@ impl Recorder {
         let ProbeResponse {
             hop,
             ordinal,
+            round,
             source_addr,
             icmp_type,
             rtt,
@@ -307,6 +320,7 @@ impl Recorder {
         self.write(Event::Reply {
             hop: hop as u8,
             probe,
+            round: *round,
             from: self.show(hop, *source_addr),
             kind,
             rtt_ms: rtt.as_nanos() as f64 / 1e6,
@@ -512,6 +526,7 @@ mod tests {
         ProbeResponse {
             hop,
             ordinal: Some(probe),
+            round: 0,
             source_addr: from,
             icmp_type: IcmpResponseType::TimeExceeded,
             rtt: Duration::from_millis(5),
@@ -537,6 +552,7 @@ mod tests {
             event: Event::Reply {
                 hop: 3,
                 probe: 7,
+                round: 2,
                 from: "198.51.100.1".parse().unwrap(),
                 kind: Answer::TimeExceeded,
                 rtt_ms: 12.345678,
@@ -548,12 +564,31 @@ mod tests {
         let text = serde_json::to_string(&line).unwrap();
         assert_eq!(
             text,
-            r#"{"t":1.25,"event":"reply","hop":3,"probe":7,"from":"198.51.100.1","kind":"time_exceeded","rtt_ms":12.345678,"reply_ttl":61}"#
+            r#"{"t":1.25,"event":"reply","hop":3,"probe":7,"round":2,"from":"198.51.100.1","kind":"time_exceeded","rtt_ms":12.345678,"reply_ttl":61}"#
         );
         let back: Line = serde_json::from_str(&text).unwrap();
         assert_eq!(back.event, line.event);
         let reset: Line = serde_json::from_str(r#"{"t":3,"event":"reset"}"#).unwrap();
         assert_eq!(reset.event, Event::Reset);
+    }
+
+    #[test]
+    fn old_logs_without_a_round_default_to_round_zero() {
+        let lines = [
+            r#"{"t":0.01,"event":"sent","hop":1,"flow":0,"probe":0}"#,
+            r#"{"t":0.02,"event":"reply","hop":1,"probe":0,"from":"198.51.100.1","kind":"time_exceeded","rtt_ms":1.5,"reply_ttl":63}"#,
+            r#"{"t":0.03,"event":"timeout","hop":2,"probe":0}"#,
+        ];
+        for text in lines {
+            let line: Line = serde_json::from_str(text).unwrap();
+            let round = match line.event {
+                Event::Sent { round, .. }
+                | Event::Reply { round, .. }
+                | Event::Timeout { round, .. } => round,
+                _ => panic!("{text}"),
+            };
+            assert_eq!(round, 0, "{text}");
+        }
     }
 
     #[test]
@@ -600,7 +635,7 @@ mod tests {
         let cli = ["mtr-ng", "-n", "--record"];
         let cli = cli.into_iter().chain([path.to_str().unwrap(), "192.0.2.1"]);
         let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
-        let probe = live.sent(0, 0);
+        let probe = live.sent(0, 0, 0);
         live.apply_response(&reply(0, probe, "198.51.100.1".parse().unwrap()));
         live.canary_sent(0, 0);
         live.canary_reply(
@@ -639,8 +674,8 @@ mod tests {
     #[test]
     fn extensions_sit_between_the_reply_ttl_and_the_nat() {
         let lines = [
-            r#"{"t":0.03,"event":"reply","hop":5,"probe":0,"from":"198.51.100.51","kind":"time_exceeded","rtt_ms":14.6,"reply_ttl":251,"mpls":[{"label":24017,"tc":0,"bottom":true,"ttl":1}],"nat":{"source":"198.51.100.77"}}"#,
-            r#"{"t":0.04,"event":"reply","hop":7,"probe":0,"from":"203.0.113.7","kind":"time_exceeded","rtt_ms":23.5,"reply_ttl":247,"mpls":[{"label":24005,"tc":0,"bottom":true,"ttl":1}],"interfaces":[{"role":"incoming","index":531,"addr":"203.0.113.6","name":"et-0/0/2.100","mtu":9192}]}"#,
+            r#"{"t":0.03,"event":"reply","hop":5,"probe":0,"round":4,"from":"198.51.100.51","kind":"time_exceeded","rtt_ms":14.6,"reply_ttl":251,"mpls":[{"label":24017,"tc":0,"bottom":true,"ttl":1}],"nat":{"source":"198.51.100.77"}}"#,
+            r#"{"t":0.04,"event":"reply","hop":7,"probe":0,"round":4,"from":"203.0.113.7","kind":"time_exceeded","rtt_ms":23.5,"reply_ttl":247,"mpls":[{"label":24005,"tc":0,"bottom":true,"ttl":1}],"interfaces":[{"role":"incoming","index":531,"addr":"203.0.113.6","name":"et-0/0/2.100","mtu":9192}]}"#,
         ];
         for text in lines {
             let line: Line = serde_json::from_str(text).unwrap();
@@ -672,7 +707,7 @@ mod tests {
         let cli = cli.into_iter().chain([path.to_str().unwrap(), "192.0.2.1"]);
         let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
         let target: IpAddr = "192.0.2.1".parse().unwrap();
-        let probe = live.sent(0, 0);
+        let probe = live.sent(0, 0, 0);
         let mut answer = reply(0, probe, target);
         answer.icmp_type = IcmpResponseType::TcpReply { syn_ack: false };
         live.apply_response(&answer);
@@ -699,11 +734,11 @@ mod tests {
         let cli = cli.into_iter().chain([path.to_str().unwrap(), "192.0.2.1"]);
         let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
         for (hop, from) in [(0, gateway), (1, core)] {
-            let probe = live.sent(hop, 0);
+            let probe = live.sent(hop, 0, 0);
             live.apply_response(&reply(hop, probe, from));
         }
-        let probe = live.sent(1, 0);
-        live.lost(1, probe);
+        let probe = live.sent(1, 0, 1);
+        live.lost(1, probe, 1);
         live.set_hostname(gateway, Some("gateway.home".to_string()));
         live.set_hostname(core, Some("core-1.example".to_string()));
         let info = AsInfo {
@@ -762,7 +797,7 @@ mod tests {
             "192.0.2.1",
         ];
         let mut live = MtrSession::new(Args::parse_from(cli)).await.unwrap();
-        live.sent(0, 3);
+        live.sent(0, 3, 0);
         live.recorder.as_ref().unwrap().flush();
         drop(live);
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();

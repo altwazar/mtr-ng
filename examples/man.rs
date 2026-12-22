@@ -106,7 +106,10 @@ data sources with their licences.";
 const RECORD: &str = "--record PATH writes what the trace sees to PATH as it happens, one JSON \
 object per line: first what was traced, from where and how, then each probe sent, each reply \
 (from whom, its RTT, TTL and MPLS labels) or timeout, and each name and AS that arrived, with \
-the seconds since the start. PATH must not exist yet. --replay PATH plays a log back into the \
+the seconds since the start. Each probe event carries the hop, the probe's number at that hop \
+and the trace round that sent it; one round's events form one path even when a route change \
+reopens it. Logs from before the round was recorded still replay, with the round read as 0. \
+PATH must not exist yet. --replay PATH plays a log back into the \
 TUI at the pace it was recorded, or --replay-speed times faster, and with --report prints the \
 report at once; it sends nothing and looks nothing up, and any report format works. The path \
 MTU search and the branch search of --flows auto are not recorded. Hops hidden by \

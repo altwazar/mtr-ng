@@ -120,6 +120,8 @@ pub struct ProbeResponse {
     pub hop: usize,
     /// Which probe to this hop it answers (see `HopStats::increment_sent`)
     pub ordinal: Option<u64>,
+    /// The round that sent the probe, held across a path reopen
+    pub round: u64,
     pub source_addr: IpAddr,
     pub icmp_type: IcmpResponseType,
     pub rtt: Duration,

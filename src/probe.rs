@@ -211,6 +211,8 @@ enum Quoted {
 struct Quote {
     /// Source address in the quoted IP header
     source: IpAddr,
+    /// Destination address in the quoted IP header
+    destination: IpAddr,
     /// Checksum of the quoted echo request or UDP header
     checksum: u16,
 }
@@ -244,6 +246,8 @@ fn is_our_tcp_source_port(ports: TcpPorts, port: u16) -> bool {
 struct Ours {
     /// Identifier of flow 0's echo requests
     packet_id: u16,
+    /// The address we are tracing, which replies must name or come from
+    target: IpAddr,
     /// Source port of our UDP probes, when probing with UDP
     udp_port: Option<u16>,
     /// Ports of our TCP probes, when probing with TCP
@@ -256,13 +260,29 @@ struct Ours {
 }
 
 impl Ours {
-    fn new(packet_id: u16, udp_port: Option<u16>, source: Option<IpAddr>) -> Self {
+    fn new(packet_id: u16, target: IpAddr, udp_port: Option<u16>, source: Option<IpAddr>) -> Self {
         Self {
             packet_id,
+            target,
             udp_port,
             tcp: None,
             source,
             local: HashMap::new(),
+        }
+    }
+
+    /// Whether `reply` answers a probe for our target. Raw ICMP sockets see
+    /// every ICMP packet on the host, so another mtr-ng process's reply can
+    /// carry identifiers in our flow range and a sequence number in flight.
+    fn for_target(&self, reply: &IcmpReply) -> bool {
+        match reply.kind {
+            IcmpResponseType::EchoReply => reply.source == self.target,
+            // An error quotes the probe's IP header. A ping socket hands back
+            // the probe without a quote, but the kernel scopes those errors to
+            // the socket that sent the probe.
+            _ => reply
+                .quote
+                .is_none_or(|quote| quote.destination == self.target),
         }
     }
 
@@ -437,13 +457,15 @@ impl ProbeEngine {
         };
 
         // A ping socket's probes all carry the identifier the kernel gave it.
-        let packet_id = kernel_ident.unwrap_or(std::process::id() as u16);
+        // Raw and datagram sockets pick a random base: using the PID lets
+        // concurrent instances with neighbouring PIDs share a flow range.
+        let packet_id = kernel_ident.unwrap_or_else(rand::random::<u16>);
         let source = match (&udp, &tcp) {
             (Some(udp), _) => Some(udp.source),
             (_, Some(tcp)) => Some(tcp.source),
             _ => source_address(target).ok(),
         };
-        let mut ours = Ours::new(packet_id, udp.as_ref().map(|udp| udp.port), source);
+        let mut ours = Ours::new(packet_id, target, udp.as_ref().map(|udp| udp.port), source);
         ours.tcp = tcp.as_ref().map(|tcp| TcpPorts {
             first_src_port: tcp.source_port,
             dst_port: tcp.dest_port,
@@ -832,6 +854,9 @@ fn decode(packet: Packet, ipv6: bool, ours: &mut Ours, received_at: Instant) -> 
 impl Ours {
     /// `reply` as a `Reply` if it answers one of our probes.
     fn reply(&mut self, reply: IcmpReply, received_at: Instant) -> Option<Reply> {
+        if !self.for_target(&reply) {
+            return None;
+        }
         let (seq, nat) = self.seq(reply.probe, reply.quote)?;
         Some(Reply {
             kind: reply.kind,
@@ -1211,8 +1236,15 @@ fn parse_icmpv4(buf: &[u8]) -> Option<IcmpReply> {
             return None;
         }
         let source = Ipv4Addr::new(inner[12], inner[13], inner[14], inner[15]);
+        let destination = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
         let probe = inner[inner_ihl..].first_chunk()?;
-        quoted(inner[9], probe, ECHO_REQUEST, source.into())?
+        quoted(
+            inner[9],
+            probe,
+            ECHO_REQUEST,
+            source.into(),
+            destination.into(),
+        )?
     };
     let ext = match kind {
         IcmpResponseType::EchoReply => Extensions::default(),
@@ -1253,12 +1285,14 @@ fn parse_icmpv6(buf: &[u8], source: IpAddr, hop_limit: Option<u8>) -> Option<Icm
         // 8-byte ICMPv6 header, then the 40-byte quoted IPv6 header and our probe
         let inner = buf.get(8..8 + 40 + 8)?;
         let source = <[u8; 16]>::try_from(&inner[8..24]).ok()?;
+        let destination = <[u8; 16]>::try_from(&inner[24..40]).ok()?;
         let probe = inner[40..].first_chunk()?;
         quoted(
             inner[6],
             probe,
             ECHO_REQUEST_V6,
             Ipv6Addr::from(source).into(),
+            Ipv6Addr::from(destination).into(),
         )?
     };
     let ext = match kind {
@@ -1292,6 +1326,7 @@ fn quoted(
     quoted: &[u8; 8],
     echo_request: u8,
     source: IpAddr,
+    destination: IpAddr,
 ) -> Option<(Quoted, Option<Quote>)> {
     let word = |at: usize| u16::from_be_bytes([quoted[at], quoted[at + 1]]);
     let (probe, checksum) = match protocol {
@@ -1315,7 +1350,14 @@ fn quoted(
         }
         _ => return None,
     };
-    Some((probe, Some(Quote { source, checksum })))
+    Some((
+        probe,
+        Some(Quote {
+            source,
+            destination,
+            checksum,
+        }),
+    ))
 }
 
 /// The `len`-byte payload of a UDP probe whose checksum, as the kernel will compute
@@ -1433,19 +1475,26 @@ mod tests {
     use super::*;
 
     const ROUTER: [u8; 4] = [10, 0, 0, 1];
+    const TARGET: [u8; 4] = [192, 0, 2, 1];
 
     fn echo_of(id: u16, seq: u16) -> Quoted {
         Quoted::Echo { id, seq }
     }
 
-    /// IPv4 header with the given header length (in bytes), protocol and source.
-    fn ipv4_header(ihl: usize, proto: u8, src: [u8; 4]) -> Vec<u8> {
+    /// IPv4 header with the given header length (in bytes), protocol, source and destination.
+    fn ipv4_header_to(ihl: usize, proto: u8, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
         let mut h = vec![0u8; ihl];
         h[0] = 0x40 | (ihl / 4) as u8;
         h[8] = 57; // TTL
         h[9] = proto;
         h[12..16].copy_from_slice(&src);
+        h[16..20].copy_from_slice(&dst);
         h
+    }
+
+    /// IPv4 header addressed to the test target.
+    fn ipv4_header(ihl: usize, proto: u8, src: [u8; 4]) -> Vec<u8> {
+        ipv4_header_to(ihl, proto, src, TARGET)
     }
 
     fn echo(kind: u8, id: u16, seq: u16) -> Vec<u8> {
@@ -1492,6 +1541,7 @@ mod tests {
         let r = parse_icmpv4(&time_exceeded(&inner)).unwrap();
         let quote = Quote {
             source: IpAddr::from([192, 168, 1, 2]),
+            destination: IpAddr::from(TARGET),
             checksum: 0x2c01,
         };
         assert_eq!(r.quote, Some(quote));
@@ -1501,6 +1551,7 @@ mod tests {
         let r = parse_icmpv4(&time_exceeded(&inner)).unwrap();
         let quote = Quote {
             source: IpAddr::from([203, 0, 113, 9]),
+            destination: IpAddr::from(TARGET),
             checksum: 0x9c41,
         };
         assert_eq!(r.quote, Some(quote), "UDP");
@@ -1547,7 +1598,7 @@ mod tests {
             dst_port,
             seq,
         };
-        let mut ours = Ours::new(0x1234, None, None);
+        let mut ours = Ours::new(0x1234, TARGET.into(), None, None);
         ours.tcp = Some(TcpPorts {
             first_src_port: 24000,
             dst_port: 443,
@@ -1722,14 +1773,14 @@ mod tests {
             dst_port,
             checksum: 40000,
         };
-        let mut ours = Ours::new(0x1234, Some(0xec6f), None);
+        let mut ours = Ours::new(0x1234, TARGET.into(), Some(0xec6f), None);
         let mut seq = |probe| ours.seq(probe, None).map(|(seq, _)| seq);
         assert_eq!(seq(udp(0xec6f, UDP_PORT)), Some(40000));
         assert_eq!(seq(udp(0xec6f, UDP_PORT + MAX_FLOWS - 1)), Some(40000));
         assert_eq!(seq(udp(0xec6f, UDP_PORT + MAX_FLOWS)), None, "no such flow");
         assert_eq!(seq(udp(0xec70, UDP_PORT)), None, "another socket");
         assert_eq!(seq(echo_of(0x1234, 40000)), None, "not probing with ICMP");
-        let mut icmp = Ours::new(0x1234, None, None);
+        let mut icmp = Ours::new(0x1234, TARGET.into(), None, None);
         let mut seq = |probe| icmp.seq(probe, None).map(|(seq, _)| seq);
         assert_eq!(seq(udp(0xec6f, UDP_PORT)), None, "not probing with UDP");
         assert_eq!(seq(echo_of(0x1234, 40000)), Some(40000));
@@ -1739,8 +1790,14 @@ mod tests {
     fn a_quote_from_another_address_or_with_another_checksum_shows_a_nat() {
         let home: IpAddr = [192, 168, 1, 2].into();
         let public: IpAddr = [203, 0, 113, 9].into();
-        let mut ours = Ours::new(0x1234, None, Some(home));
-        let quote = |source, checksum| Some(Quote { source, checksum });
+        let mut ours = Ours::new(0x1234, TARGET.into(), None, Some(home));
+        let quote = |source, checksum| {
+            Some(Quote {
+                source,
+                destination: TARGET.into(),
+                checksum,
+            })
+        };
         let flow_1 = echo_of(0x1235, 40000);
         assert_eq!(
             ours.seq(flow_1, quote(home, FLOW_CHECKSUM + 1)),
@@ -1759,13 +1816,14 @@ mod tests {
         assert_eq!(ours.seq(flow_1, None), Some((40000, None)), "an echo reply");
 
         let home6: IpAddr = "2001:db8::2".parse().unwrap();
-        let mut ours6 = Ours::new(0x1234, None, Some(home6));
+        let mut ours6 = Ours::new(0x1234, TARGET.into(), None, Some(home6));
         assert_eq!(
             ours6.seq(flow_1, quote(home6, 0xbeef)),
             Some((40000, None)),
             "an ICMPv6 checksum covers the addresses, so it isn't known"
         );
-        let unknown = Ours::new(0x1234, None, None).seq(flow_1, quote(public, FLOW_CHECKSUM + 1));
+        let unknown = Ours::new(0x1234, TARGET.into(), None, None)
+            .seq(flow_1, quote(public, FLOW_CHECKSUM + 1));
         assert_eq!(unknown, Some((40000, None)), "no source to compare");
     }
 
@@ -1797,9 +1855,10 @@ mod tests {
                 };
                 let quote = Some(Quote {
                     source: public,
+                    destination: dst,
                     checksum: translated,
                 });
-                let mut ours = Ours::new(0x1234, Some(0xec6f), Some(home));
+                let mut ours = Ours::new(0x1234, dst, Some(0xec6f), Some(home));
                 assert_eq!(
                     ours.seq(probe, quote),
                     Some((seq, Some(Nat::Source(public)))),
@@ -1891,12 +1950,118 @@ mod tests {
     }
 
     #[test]
+    fn replies_for_another_target_are_ignored() {
+        let now = Instant::now();
+        let home = [192, 168, 1, 2];
+        let target: IpAddr = TARGET.into();
+        let other = [203, 0, 113, 9];
+
+        // Echo replies must come from the target itself.
+        let mut ours = Ours::new(0x1234, target, None, Some(home.into()));
+        let mut from_other = ipv4_header(20, 1, other);
+        from_other.extend(echo(0, 0x1234, 40000));
+        let packet = Packet {
+            bytes: &from_other,
+            from: None,
+            hop_limit: None,
+        };
+        assert!(decode(packet, false, &mut ours, now).is_none());
+        let mut from_target = ipv4_header(20, 1, TARGET);
+        from_target.extend(echo(0, 0x1234, 40000));
+        let packet = Packet {
+            bytes: &from_target,
+            from: None,
+            hop_limit: None,
+        };
+        assert!(decode(packet, false, &mut ours, now).is_some());
+
+        // An error quotes the probe's destination in its inner IP header.
+        let quote_error = |dst| {
+            let mut inner = ipv4_header_to(20, 1, home, dst);
+            inner.extend(echo(8, 0x1234, 40001));
+            time_exceeded(&inner)
+        };
+        let wrong = quote_error(other);
+        let packet = Packet {
+            bytes: &wrong,
+            from: None,
+            hop_limit: None,
+        };
+        assert!(decode(packet, false, &mut ours, now).is_none());
+        let right = quote_error(TARGET);
+        let packet = Packet {
+            bytes: &right,
+            from: None,
+            hop_limit: None,
+        };
+        assert!(decode(packet, false, &mut ours, now).is_some());
+    }
+
+    #[test]
+    fn errors_must_quote_our_target_for_every_protocol() {
+        let now = Instant::now();
+        let home: [u8; 4] = [192, 168, 1, 2];
+        let target: IpAddr = TARGET.into();
+        let other = [203, 0, 113, 9];
+        let udp_header = [0xec, 0x6f, 0x82, 0x9a, 0, 16, 0x9c, 0x41];
+        let tcp_header = [0x5d, 0xc0, 0x01, 0xbb, 0, 0, 0x9c, 0x41];
+        let echo_request = echo(8, 0x1234, 40000);
+        let cases: [(u8, &[u8]); 3] = [
+            (1, &echo_request),
+            (UDP_PROTOCOL, &udp_header),
+            (TCP_PROTOCOL, &tcp_header),
+        ];
+        for (protocol, payload) in cases {
+            let mut ours = match protocol {
+                1 => Ours::new(0x1234, target, None, Some(home.into())),
+                UDP_PROTOCOL => Ours::new(0x1234, target, Some(0xec6f), Some(home.into())),
+                TCP_PROTOCOL => {
+                    let mut ours = Ours::new(0x1234, target, None, Some(home.into()));
+                    ours.tcp = Some(TcpPorts {
+                        first_src_port: 24000,
+                        dst_port: 443,
+                    });
+                    ours
+                }
+                _ => unreachable!(),
+            };
+            for (dst, expected) in [(other, false), (TARGET, true)] {
+                let mut inner = ipv4_header_to(20, protocol, home, dst);
+                inner.extend_from_slice(payload);
+                let packet_bytes = time_exceeded(&inner);
+                let packet = Packet {
+                    bytes: &packet_bytes,
+                    from: None,
+                    hop_limit: None,
+                };
+                let got = decode(packet, false, &mut ours, now);
+                assert_eq!(got.is_some(), expected, "protocol {protocol} to {dst:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ping_socket_errors_without_a_quote_are_ours() {
+        let target: IpAddr = TARGET.into();
+        let mut ours = Ours::new(0x1234, target, None, Some([192, 168, 1, 2].into()));
+        let reply = IcmpReply {
+            kind: IcmpResponseType::TimeExceeded,
+            source: ROUTER.into(),
+            probe: echo_of(0x1234, 40000),
+            quote: None,
+            ttl: Some(62),
+            ext: Extensions::default(),
+        };
+        assert!(ours.reply(reply, Instant::now()).is_some());
+    }
+
+    #[test]
     fn decode_keeps_only_our_identifiers() {
         let now = Instant::now();
         let reply_with_id = |id| {
             let mut p = ipv4_header(20, 1, [1, 1, 1, 1]);
             p.extend(echo(0, id, 40000));
-            let mut ours = Ours::new(0x1234, None, None);
+            let mut ours = Ours::new(0x1234, [1, 1, 1, 1].into(), None, None);
             let packet = Packet {
                 bytes: &p,
                 from: None,
@@ -1970,7 +2135,9 @@ mod tests {
         let mut inner = vec![0u8; 40];
         inner[6] = 58;
         let home: Ipv6Addr = "2001:db8:1::2".parse().unwrap();
+        let target: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
         inner[8..24].copy_from_slice(&home.octets());
+        inner[24..40].copy_from_slice(&target.octets());
         p.extend(inner);
         p.extend(echo(128, 0x1234, 40004));
         let src: IpAddr = "2001:db8::1".parse().unwrap();
@@ -1978,6 +2145,15 @@ mod tests {
         assert_eq!(r.kind, IcmpResponseType::TimeExceeded);
         assert_eq!((r.probe, r.source), (echo_of(0x1234, 40004), src));
         assert_eq!(r.ttl, Some(62), "the hop limit from the control message");
-        assert_eq!(r.quote.map(|quote| quote.source), Some(home.into()));
+        let quote = r.quote.unwrap();
+        assert_eq!(quote.source, IpAddr::from(home));
+        assert_eq!(quote.destination, IpAddr::from(target));
+        let mut ours = Ours::new(0x1234, target.into(), None, Some(home.into()));
+        assert!(ours.reply(r, Instant::now()).is_some());
+        let other: Ipv6Addr = "2001:db8:1::9".parse().unwrap();
+        let mut ours = Ours::new(0x1234, other.into(), None, Some(home.into()));
+        let p = p.clone();
+        let r = parse_icmpv6(&p, src, Some(62)).unwrap();
+        assert!(ours.reply(r, Instant::now()).is_none());
     }
 }
